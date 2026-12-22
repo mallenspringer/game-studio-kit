@@ -1,0 +1,12 @@
+{
+  "name": "game-studio-kit",
+  "displayName": "Game Studio Kit",
+  "description": "Shared game-dev studio knowledge base, reusable library catalog, and learning-harvest workflow across projects.",
+  "version": "0.1.0",
+  "repository": "https://github.com/mallenspringer/game-studio-kit",
+  "suggestedPrompts": [
+    "Check the Game Studio Kit catalog before we design this system",
+    "Harvest learnings from what we just built or fixed into the studio inbox",
+    "Curate the Game Studio Kit inbox and update the reference catalog"
+  ]
+}
