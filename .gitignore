@@ -8,6 +8,14 @@ desktop.ini
 # Local tool caches
 .vscode/
 .idea/
+.vs/
 __pycache__/
 *.pyc
 node_modules/
+
+# .NET / Godot build artifacts
+bin/
+obj/
+.godot/
+*.user
+TestResults/
