@@ -1,0 +1,1463 @@
+"""studio-miniature-sculpt — Reusable headless Blender 5.2+ Tabletop Miniature Sculpting Library.
+
+4-stage procedural sculpting & painting pipeline (zero VIEW_3D UI context required):
+  1. Voxel-Remesh Organic Anatomy: fuse overlapping muscle/garment volumes via
+     REMESH(VOXEL) -> SMOOTH -> DECIMATE, then assign clean post-remesh UVs.
+  2. Real Headless Cloth Simulation: pin garment tops via vertex group, collide
+     against a manifold voxel mannequin, apply directional WIND, step frame_set()
+     headlessly, transform back into parent local space, and SOLIDIFY for resin thickness.
+  3. Shrinkwrap Conformal Gear: project straps, baldrics, belts, spaulders & cuffs
+     directly onto the sculpted anatomy with OUTSIDE_SURFACE offset + SOLIDIFY + BEVEL.
+  4. Whole-Character BVHTree Paint Bake: cast 32 Fibonacci-hemisphere rays for deep
+     cool oil-wash contact AO + discrete convex curvature for warm 'Eavy Metal edge
+     highlights + zenithal hue ramp baked into BYTE_COLOR corner attribute 'Color' (COLOR_0).
+
+Compatible with Blender 5.2 LTS (uses bundled NumPy + mathutils.bvhtree.BVHTree).
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+import zlib
+from pathlib import Path
+from typing import Callable, Sequence
+
+import bmesh
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
+
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_GENERATED_STEMS: set[str] = set()
+
+
+# ---------------------------------------------------------------------------
+# Color & Hierarchy Helpers
+# ---------------------------------------------------------------------------
+
+def rgba(hex_or_rgb: str | tuple[float, float, float], alpha: float = 1.0) -> tuple[float, float, float, float]:
+    if isinstance(hex_or_rgb, str):
+        s = hex_or_rgb.lstrip("#")
+        r = int(s[0:2], 16) / 255.0
+        g = int(s[2:4], 16) / 255.0
+        b = int(s[4:6], 16) / 255.0
+        return (pow(r, 2.2), pow(g, 2.2), pow(b, 2.2), alpha)
+    return (hex_or_rgb[0], hex_or_rgb[1], hex_or_rgb[2], alpha)
+
+
+def collect_hierarchy(root_objs: Sequence[bpy.types.Object]) -> list[bpy.types.Object]:
+    out: list[bpy.types.Object] = []
+    stack = list(root_objs)
+    seen: set[int] = set()
+    while stack:
+        obj = stack.pop()
+        if obj is None or obj.as_pointer() in seen:
+            continue
+        seen.add(obj.as_pointer())
+        out.append(obj)
+        stack.extend(obj.children)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Fast Vectorized NumPy PNG & Noise Helpers
+# ---------------------------------------------------------------------------
+
+def _chunk(ctype: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+
+def _write_png_rgb_np(path: Path, rgb_u8: np.ndarray) -> None:
+    h, w, _ = rgb_u8.shape
+    raw = np.empty((h, w * 3 + 1), dtype=np.uint8)
+    raw[:, 0] = 0
+    raw[:, 1:] = rgb_u8.reshape(h, w * 3)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(raw.tobytes(), level=6)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(PNG_SIG + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b""))
+
+
+def _smoothstep(edge0, edge1, x: np.ndarray) -> np.ndarray:
+    diff = edge1 - edge0
+    safe_diff = np.where(np.abs(diff) < 1e-6, 1e-6, diff)
+    t = np.clip((x - edge0) / safe_diff, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _hash2_np(ix: np.ndarray, iy: np.ndarray, seed: int) -> np.ndarray:
+    n = (
+        ix.astype(np.uint32) * np.uint32(374761393)
+        + iy.astype(np.uint32) * np.uint32(668265263)
+        + np.uint32((seed * 1442695041) & 0xFFFFFFFF)
+    )
+    n = (n ^ (n >> np.uint32(13))) * np.uint32(1274126177)
+    n = n ^ (n >> np.uint32(16))
+    return (n & np.uint32(0xFFFFFF)).astype(np.float32) / float(0x1000000)
+
+
+def _tile_noise_np(u: np.ndarray, v: np.ndarray, freq_x: int, freq_y: int, seed: int) -> np.ndarray:
+    fx = u * freq_x
+    fy = v * freq_y
+    ix = np.floor(fx).astype(np.int64)
+    iy = np.floor(fy).astype(np.int64)
+    tx = fx - ix
+    ty = fy - iy
+    tx = tx * tx * (3.0 - 2.0 * tx)
+    ty = ty * ty * (3.0 - 2.0 * ty)
+    x0, y0 = ix % freq_x, iy % freq_y
+    x1, y1 = (ix + 1) % freq_x, (iy + 1) % freq_y
+    a = _hash2_np(x0, y0, seed)
+    b = _hash2_np(x1, y0, seed)
+    c = _hash2_np(x0, y1, seed)
+    d = _hash2_np(x1, y1, seed)
+    return (a + (b - a) * tx) * (1.0 - ty) + (c + (d - c) * tx) * ty
+
+
+def _fbm_np(u: np.ndarray, v: np.ndarray, fx: int, fy: int, seed: int) -> np.ndarray:
+    return (
+        _tile_noise_np(u, v, fx, fy, seed) * 0.54
+        + _tile_noise_np(u, v, fx * 2, fy * 2, seed + 17) * 0.30
+        + _tile_noise_np(u, v, fx * 4, fy * 4, seed + 37) * 0.16
+    )
+
+
+def _blend_layer(canvas: np.ndarray, color: Sequence[float], alpha: np.ndarray) -> np.ndarray:
+    a = np.clip(alpha, 0.0, 1.0)[..., None]
+    col = np.array(color, dtype=np.float32)[None, None, :]
+    return canvas * (1.0 - a) + col * a
+
+
+def _emit_triplet_np(
+    tex_dir: Path,
+    stem: str,
+    alb_rgb: np.ndarray,
+    height: np.ndarray,
+    r_min: float,
+    r_max: float,
+    n_str: float,
+) -> tuple[Path, Path, Path]:
+    p_alb = tex_dir / f"{stem}_albedo.png"
+    p_nrm = tex_dir / f"{stem}_normal.png"
+    p_rgh = tex_dir / f"{stem}_roughness.png"
+
+    _write_png_rgb_np(p_alb, np.clip(alb_rgb * 255.0 + 0.5, 0, 255).astype(np.uint8))
+
+    tl = np.roll(np.roll(height, 1, axis=0), 1, axis=1)
+    tc = np.roll(height, 1, axis=0)
+    tr = np.roll(np.roll(height, 1, axis=0), -1, axis=1)
+    ml = np.roll(height, 1, axis=1)
+    mr = np.roll(height, -1, axis=1)
+    bl = np.roll(np.roll(height, -1, axis=0), 1, axis=1)
+    bc = np.roll(height, -1, axis=0)
+    br = np.roll(np.roll(height, -1, axis=0), -1, axis=1)
+    gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)
+    gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)
+    nx, ny, nz = -gx * n_str, -gy * n_str, np.ones_like(height)
+    inv = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)
+    nrm = np.stack((nx * inv * 0.5 + 0.5, ny * inv * 0.5 + 0.5, nz * inv * 0.5 + 0.5), axis=-1)
+    _write_png_rgb_np(p_nrm, np.clip(nrm * 255.0 + 0.5, 0, 255).astype(np.uint8))
+
+    r_val = np.clip(r_min + (1.0 - height) * (r_max - r_min), 0.0, 1.0)
+    _write_png_rgb_np(p_rgh, np.clip(np.stack((r_val, r_val, r_val), axis=-1) * 255.0 + 0.5, 0, 255).astype(np.uint8))
+    return p_alb, p_nrm, p_rgh
+
+
+# ---------------------------------------------------------------------------
+# Painterly Tabletop Miniature Texture Suite
+# ---------------------------------------------------------------------------
+
+def generate_heroic_face_map(
+    tex_dir: Path,
+    stem: str = "mini_face_heroic_thief",
+    iris_low_rgb: tuple[float, float, float] = (0.96, 0.70, 0.22),
+    iris_high_rgb: tuple[float, float, float] = (0.52, 0.26, 0.07),
+    brow_rgb: tuple[float, float, float] = (0.20, 0.12, 0.08),
+    skin_base_rgb: tuple[float, float, float] = (0.935, 0.768, 0.640),
+    eye_span_x: float = 0.068,
+    eye_height: float = 0.036,
+    eye_center_v: float = 0.535,
+    eye_offset_u: float = 0.155,
+) -> tuple[Path, Path]:
+    """Generate a 512x512 heroic tabletop miniature painted face map + 256x256 roughness map.
+
+    Calibrated for realistic-heroic ~4.8-head proportions (sharp, focused eyes recessed
+    beneath a shadowed brow — not oversized bobblehead anime eyes).
+    """
+    p_alb = tex_dir / f"{stem}_albedo.png"
+    p_rgh = tex_dir / f"{stem}_roughness.png"
+    if stem in _GENERATED_STEMS and p_alb.exists() and p_rgh.exists():
+        return p_alb, p_rgh
+
+    size = 512
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    u = (xx + 0.5) / size
+    v = 1.0 - (yy + 0.5) / size
+
+    brush = _fbm_np(u, v, 6, 14, 101)
+    micro = _tile_noise_np(u, v, 24, 24, 202)
+    skin = np.empty((size, size, 3), dtype=np.float32)
+    skin[..., 0] = skin_base_rgb[0] + (brush - 0.5) * 0.030 + (micro - 0.5) * 0.010
+    skin[..., 1] = skin_base_rgb[1] + (brush - 0.5) * 0.028 + (micro - 0.5) * 0.010
+    skin[..., 2] = skin_base_rgb[2] + (brush - 0.5) * 0.026 + (micro - 0.5) * 0.010
+
+    # Deep moody brow/temple/hollow-cheek oil-wash shading for tabletop miniature contrast
+    side_dist = np.abs(u - 0.5) * 2.0
+    temple_ao = _smoothstep(0.42, 0.95, side_dist) * 0.34
+    brow_ao = np.exp(-(((v - (eye_center_v + 0.042)) / 0.055) ** 2)) * (1.0 - _smoothstep(0.32, 0.48, np.abs(u - 0.5))) * 0.30
+    forehead_ao = _smoothstep(0.68, 0.98, v) * 0.32
+    jaw_ao = (1.0 - _smoothstep(0.08, 0.36, v)) * 0.24
+    skin = _blend_layer(skin, (0.50, 0.34, 0.32), np.clip(temple_ao + brow_ao + forehead_ao + jaw_ao, 0.0, 0.48))
+
+    # Crisp sunlit highlight on nasal bridge, cheekbones & center forehead
+    nose_hi = np.exp(-(((u - 0.5) / 0.042) ** 2 + ((v - 0.44) / 0.085) ** 2)) * 0.26
+    cheek_hi = (
+        np.exp(-(((u - 0.27) / 0.095) ** 2 + ((v - 0.435) / 0.048) ** 2))
+        + np.exp(-(((u - 0.73) / 0.095) ** 2 + ((v - 0.435) / 0.048) ** 2))
+    )
+    skin = _blend_layer(skin, (1.00, 0.91, 0.82), np.clip(nose_hi + cheek_hi * 0.14, 0.0, 0.34))
+
+    # Subtle weathered rose warmth across upper cheeks & nose bridge
+    blush = (
+        np.exp(-(((u - 0.26) / 0.115) ** 2 + ((v - 0.42) / 0.048) ** 2)) * 0.26
+        + np.exp(-(((u - 0.74) / 0.115) ** 2 + ((v - 0.42) / 0.048) ** 2)) * 0.26
+        + np.exp(-(((u - 0.50) / 0.10) ** 2 + ((v - 0.42) / 0.032) ** 2)) * 0.12
+    )
+    skin = _blend_layer(skin, (0.86, 0.44, 0.40), np.clip(blush, 0.0, 0.34))
+
+    # Nose tip cast shadow
+    nose_sh = np.exp(-(((u - 0.50) / 0.042) ** 2 + ((v - 0.375) / 0.018) ** 2)) * 0.34
+    skin = _blend_layer(skin, (0.48, 0.30, 0.28), nose_sh)
+
+    # Focused, sharp heroic eyes
+    for cx, sgn in ((0.5 - eye_offset_u, -1.0), (0.5 + eye_offset_u, 1.0)):
+        lx = (u - cx) * sgn  # + outward
+        ly = v - eye_center_v
+
+        # Recessed eyelid crease shadow
+        crease_y = eye_height * 1.18 - 0.010 * lx / max(0.01, eye_span_x) - 0.030 * (lx / max(0.01, eye_span_x * 1.2)) ** 2
+        crease_m = np.exp(-((ly - crease_y) / 0.0065) ** 2) * (1.0 - _smoothstep(eye_span_x * 0.9, eye_span_x * 1.4, np.abs(lx)))
+        skin = _blend_layer(skin, (0.42, 0.26, 0.24), crease_m * 0.46)
+
+        tilt_y = ly + lx * 0.14  # sharp focused inward tilt
+        rad_t = np.sqrt(np.maximum(0.0, 1.0 - (lx / eye_span_x) ** 2))
+        top_curve = eye_height * rad_t
+        bot_curve = -eye_height * 0.72 * rad_t
+        eye_mask = (
+            _smoothstep(0.003, -0.003, np.maximum(tilt_y - top_curve, bot_curve - tilt_y))
+            * _smoothstep(eye_span_x + 0.003, eye_span_x - 0.003, np.abs(lx))
+        )
+
+        # Cream sclera with deep upper-lid cast shadow
+        sclera = np.full((size, size, 3), (0.94, 0.93, 0.90), dtype=np.float32)
+        lid_sh = _smoothstep(0.000, eye_height * 0.92, tilt_y)
+        sclera = _blend_layer(sclera, (0.56, 0.60, 0.70), lid_sh * 0.68)
+        skin = skin * (1.0 - eye_mask[..., None]) + sclera * eye_mask[..., None]
+
+        # Compact heroic iris (sharp gaze)
+        ix_c = lx + 0.006 * (-sgn)
+        iy_c = ly - 0.002
+        ir_rx = eye_span_x * 0.48
+        ir_ry = eye_height * 0.96
+        ir_d = np.sqrt((ix_c / ir_rx) ** 2 + (iy_c / ir_ry) ** 2)
+        ang = np.arctan2(iy_c, ix_c)
+        iris_mask = _smoothstep(1.03, 0.92, ir_d) * eye_mask
+
+        iris_t = np.clip((iy_c + ir_ry) / (2.0 * ir_ry), 0.0, 1.0)
+        iris_col = np.empty((size, size, 3), dtype=np.float32)
+        for ch in range(3):
+            iris_col[..., ch] = iris_low_rgb[ch] * (1.0 - iris_t) + iris_high_rgb[ch] * iris_t
+
+        stri = 0.5 + 0.5 * np.sin(ang * 20.0 + ir_d * 2.5)
+        iris_col = _blend_layer(iris_col, (1.0, 0.88, 0.42), stri * _smoothstep(0.32, 0.68, ir_d) * (1.0 - _smoothstep(0.75, 0.95, ir_d)) * 0.28)
+        cres = np.exp(-(((ix_c) / (ir_rx * 0.72)) ** 2 + ((iy_c + ir_ry * 0.52) / (ir_ry * 0.28)) ** 2))
+        iris_col = _blend_layer(iris_col, (1.0, 0.94, 0.58), cres * 0.72)
+        limbal = _smoothstep(0.72, 0.94, ir_d)
+        iris_col = _blend_layer(iris_col, (0.10, 0.06, 0.04), limbal * 0.90)
+        iris_col = _blend_layer(iris_col, (0.14, 0.07, 0.04), _smoothstep(ir_ry * 0.25, ir_ry * 0.90, iy_c) * 0.58)
+        skin = skin * (1.0 - iris_mask[..., None]) + iris_col * iris_mask[..., None]
+
+        # Crisp dark pupil
+        pup_d = np.sqrt((ix_c / (ir_rx * 0.46)) ** 2 + ((iy_c + 0.001) / (ir_ry * 0.46)) ** 2)
+        skin = _blend_layer(skin, (0.05, 0.04, 0.06), _smoothstep(1.06, 0.84, pup_d) * eye_mask)
+
+        # Twin crisp specular catchlights
+        c1_d = np.sqrt(((ix_c + ir_rx * 0.36) / (ir_rx * 0.26)) ** 2 + ((iy_c - ir_ry * 0.36) / (ir_ry * 0.22)) ** 2)
+        c2_d = np.sqrt(((ix_c - ir_rx * 0.34) / (ir_rx * 0.14)) ** 2 + ((iy_c + ir_ry * 0.34) / (ir_ry * 0.14)) ** 2)
+        catch = np.clip(_smoothstep(1.05, 0.55, c1_d) + _smoothstep(1.05, 0.50, c2_d) * 0.82, 0.0, 1.0) * eye_mask
+        skin = _blend_layer(skin, (1.0, 0.99, 0.96), catch)
+
+        # Crisp dark-espresso upper lash line
+        lash_half = eye_span_x + 0.012
+        wing_lift = np.maximum(0.0, lx - eye_span_x * 0.65) * 0.32
+        lash_y = top_curve + wing_lift + 0.0025
+        lash_th = 0.009 + 0.005 * _smoothstep(-0.02, 0.06, lx) * (1.0 - _smoothstep(eye_span_x, lash_half, lx))
+        lash_m = (
+            _smoothstep(lash_th, lash_th * 0.35, np.abs(tilt_y - lash_y))
+            * _smoothstep(lash_half, eye_span_x * 0.94, np.abs(lx))
+            * (tilt_y > 0.001).astype(np.float32)
+        )
+        skin = _blend_layer(skin, (0.09, 0.05, 0.04), lash_m)
+
+        # Determined sharp eyebrow hugging closely above the brow shadow
+        brow_x = lx + 0.006
+        brow_y = eye_height * 1.85 + 0.018 * (brow_x / max(0.01, eye_span_x)) - 0.018 * ((brow_x - 0.015) / max(0.01, eye_span_x * 1.2)) ** 2
+        brow_t = 0.012 * (1.0 - 0.50 * _smoothstep(0.02, eye_span_x * 1.25, brow_x))
+        brow_m = (
+            _smoothstep(brow_t, brow_t * 0.35, np.abs(ly - brow_y))
+            * _smoothstep(eye_span_x * 1.28, eye_span_x * 0.96, np.abs(brow_x))
+        )
+        skin = _blend_layer(skin, brow_rgb, brow_m * 0.94)
+
+    # Glossy eye cornea vs satin-matte skin roughness
+    r_size = 256
+    ry, rx_g = np.mgrid[0:r_size, 0:r_size].astype(np.float32)
+    ru = (rx_g + 0.5) / r_size
+    rv = 1.0 - (ry + 0.5) / r_size
+    rgh = np.full((r_size, r_size), 0.62, dtype=np.float32)
+    for cx, sgn in ((0.5 - eye_offset_u, -1.0), (0.5 + eye_offset_u, 1.0)):
+        lx = (ru - cx) * sgn
+        ly = rv - eye_center_v + lx * 0.14
+        em = _smoothstep(1.05, 0.78, np.sqrt((lx / eye_span_x) ** 2 + (ly / (eye_height * 0.92)) ** 2))
+        rgh = rgh * (1.0 - em) + 0.14 * em
+
+    _write_png_rgb_np(p_alb, np.clip(skin * 255.0 + 0.5, 0, 255).astype(np.uint8))
+    _write_png_rgb_np(p_rgh, np.clip(np.stack((rgh, rgh, rgh), axis=-1) * 255.0 + 0.5, 0, 255).astype(np.uint8))
+    _GENERATED_STEMS.add(stem)
+    return p_alb, p_rgh
+
+
+def ensure_miniature_texture_triplet(tex_dir: Path, stem: str) -> tuple[Path, Path, Path]:
+    p_alb = tex_dir / f"{stem}_albedo.png"
+    p_nrm = tex_dir / f"{stem}_normal.png"
+    p_rgh = tex_dir / f"{stem}_roughness.png"
+    if stem in _GENERATED_STEMS and p_alb.exists() and p_nrm.exists() and p_rgh.exists():
+        return p_alb, p_nrm, p_rgh
+
+    size = 256
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    u = (xx + 0.5) / size
+    v = 1.0 - (yy + 0.5) / size
+
+    if stem == "mini_cloth_painted":
+        dab1 = _fbm_np(u, v, 5, 11, 301)
+        dab2 = _fbm_np(u, v, 11, 6, 319)
+        soft = _tile_noise_np(u, v, 24, 24, 347)
+        h = np.clip(0.50 * dab1 + 0.34 * dab2 + 0.16 * soft, 0.0, 1.0)
+        val = 0.88 + 0.18 * h
+        alb = np.stack((val * 0.99, val * 1.00, val * 1.01), axis=-1)
+        _GENERATED_STEMS.add(stem)
+        return _emit_triplet_np(tex_dir, stem, alb, h, 0.78, 0.92, 0.22)
+
+    if stem == "mini_leather_painted":
+        stroke = _fbm_np(u, v, 4, 10, 401)
+        sheen = _fbm_np(u, v, 8, 8, 419)
+        fine = _tile_noise_np(u, v, 20, 20, 439)
+        h = np.clip(0.45 * stroke + 0.40 * sheen + 0.15 * fine, 0.0, 1.0)
+        val = 0.85 + 0.22 * h
+        alb = np.stack((val * 1.02, val * 0.98, val * 0.94), axis=-1)
+        _GENERATED_STEMS.add(stem)
+        return _emit_triplet_np(tex_dir, stem, alb, h, 0.44, 0.64, 0.30)
+
+    if stem == "mini_metal_painted":
+        brush = _fbm_np(u, v, 3, 28, 501)
+        grad = _fbm_np(u, v, 6, 6, 523)
+        h = np.clip(0.62 * brush + 0.38 * grad, 0.0, 1.0)
+        val = 0.88 + 0.18 * h
+        alb = np.stack((val * 0.99, val * 1.00, val * 1.02), axis=-1)
+        _GENERATED_STEMS.add(stem)
+        return _emit_triplet_np(tex_dir, stem, alb, h, 0.22, 0.40, 0.22)
+
+    if stem == "mini_rope_painted":
+        twist = 0.5 + 0.5 * np.sin((u * 14.0 + v * 6.0) * math.tau)
+        fiber = _fbm_np(u, v, 16, 4, 701)
+        h = np.clip(0.65 * twist + 0.35 * fiber, 0.0, 1.0)
+        val = 0.78 + 0.28 * h
+        alb = np.stack((val * 1.03, val * 0.96, val * 0.82), axis=-1)
+        _GENERATED_STEMS.add(stem)
+        return _emit_triplet_np(tex_dir, stem, alb, h, 0.82, 0.95, 0.55)
+
+    # mini_hair_painted
+    strand1 = 0.5 + 0.5 * np.sin(u * math.tau * 10.0 + _tile_noise_np(u, v, 4, 4, 601) * 1.4)
+    strand2 = 0.5 + 0.5 * np.sin(u * math.tau * 22.0 + 1.2)
+    tip_grad = 0.84 + 0.22 * v
+    h = np.clip(0.62 * strand1 + 0.26 * strand2 + 0.12 * _fbm_np(u, v, 6, 3, 617), 0.0, 1.0)
+    val = (0.78 + 0.28 * h) * tip_grad
+    alb = np.stack((val * 1.02, val * 0.96, val * 0.90), axis=-1)
+    _GENERATED_STEMS.add(stem)
+    return _emit_triplet_np(tex_dir, stem, alb, h, 0.46, 0.66, 0.28)
+
+
+def ensure_miniature_trimmed_cloth(tex_dir: Path, stem: str, cloth_hex: str, trim_hex: str = "#E8B84E") -> tuple[Path, Path, Path]:
+    """Pre-tinted painterly cloth with true antique-gold woven embroidery band + running stitch at v=0."""
+    p_alb = tex_dir / f"{stem}_albedo.png"
+    p_nrm = tex_dir / f"{stem}_normal.png"
+    p_rgh = tex_dir / f"{stem}_roughness.png"
+    if stem in _GENERATED_STEMS and p_alb.exists() and p_nrm.exists() and p_rgh.exists():
+        return p_alb, p_nrm, p_rgh
+
+    size = 256
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    u = (xx + 0.5) / size
+    v = 1.0 - (yy + 0.5) / size
+
+    dab1 = _fbm_np(u, v, 5, 11, 301)
+    dab2 = _fbm_np(u, v, 11, 6, 319)
+    soft = _tile_noise_np(u, v, 24, 24, 347)
+    h = np.clip(0.50 * dab1 + 0.34 * dab2 + 0.16 * soft, 0.0, 1.0)
+    val = 0.86 + 0.20 * h
+
+    cs = cloth_hex.lstrip("#")
+    c_rgb = np.array([int(cs[i:i+2], 16) / 255.0 for i in (0, 2, 4)], dtype=np.float32)
+    ts = trim_hex.lstrip("#")
+    t_rgb = np.array([int(ts[i:i+2], 16) / 255.0 for i in (0, 2, 4)], dtype=np.float32)
+
+    alb = c_rgb[None, None, :] * val[..., None]
+
+    dark_band = _smoothstep(0.012, 0.038, v) * (1.0 - _smoothstep(0.130, 0.155, v))
+    alb = _blend_layer(alb, c_rgb * 0.40, dark_band * 0.72)
+
+    gold_band = _smoothstep(0.042, 0.056, v) * (1.0 - _smoothstep(0.106, 0.120, v))
+    pat_u = (u * 14.0) % 1.0 - 0.5
+    pat_v = (v - 0.081) / 0.028
+    diamond = 1.0 - _smoothstep(0.30, 0.44, np.abs(pat_u) * 1.55 + np.abs(pat_v))
+    gm = gold_band[..., None]
+    alb = alb * (1.0 - gm) + np.clip(t_rgb * (0.86 + 0.24 * diamond[..., None]), 0.0, 1.0) * gm
+
+    stitch_v = _smoothstep(0.008, 0.002, np.abs(v - 0.146))
+    stitch_u = _smoothstep(0.15, 0.30, np.sin(u * math.tau * 22.0))
+    alb = _blend_layer(alb, np.clip(t_rgb * 1.05, 0.0, 1.0), stitch_v * stitch_u * 0.90)
+    h = np.clip(h + gold_band * 0.26 + stitch_v * stitch_u * 0.14, 0.0, 1.0)
+
+    _GENERATED_STEMS.add(stem)
+    return _emit_triplet_np(tex_dir, stem, alb, h, 0.76, 0.90, 0.24)
+
+
+def _load_packed_img(path: Path, colorspace: str) -> bpy.types.Image:
+    img = bpy.data.images.load(str(path), check_existing=True)
+    img.colorspace_settings.name = colorspace
+    try:
+        img.reload()
+    except RuntimeError:
+        pass
+    try:
+        img.pack()
+    except RuntimeError:
+        pass
+    return img
+
+
+def _wire_vertex_color_multiply(nodes, links, base_socket, target_socket) -> None:
+    vcol = nodes.new("ShaderNodeVertexColor")
+    vcol.layer_name = "Color"
+    mix_vc = nodes.new("ShaderNodeMix")
+    mix_vc.data_type = "RGBA"
+    mix_vc.blend_type = "MULTIPLY"
+    mix_vc.inputs["Factor"].default_value = 1.0
+    links.new(base_socket, mix_vc.inputs["A"])
+    links.new(vcol.outputs["Color"], mix_vc.inputs["B"])
+    links.new(mix_vc.outputs["Result"], target_socket)
+
+
+def make_miniature_material(
+    name: str,
+    tex_dir: Path,
+    tex_stem: str,
+    tint_hex: str = "#FFFFFF",
+    metallic: float = 0.0,
+    roughness_scale: float = 1.0,
+    normal_strength: float = 0.24,
+    uv_scale: float = 1.0,
+    emission_hex: str | None = None,
+    emission_strength: float = 0.0,
+    trim_hex: str | None = None,
+) -> bpy.types.Material:
+    existing = bpy.data.materials.get(name)
+    if existing is not None:
+        return existing
+
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    bsdf = nodes.get("Principled BSDF") or nodes.new("ShaderNodeBsdfPrincipled")
+
+    if tex_stem.startswith("mini_face_"):
+        p_alb, p_rgh = generate_heroic_face_map(tex_dir, stem=tex_stem)
+        img_alb = nodes.new("ShaderNodeTexImage")
+        img_alb.image = _load_packed_img(p_alb, "sRGB")
+        img_alb.extension = "EXTEND"
+        img_alb.interpolation = "Linear"
+
+        img_rgh = nodes.new("ShaderNodeTexImage")
+        img_rgh.image = _load_packed_img(p_rgh, "Non-Color")
+        img_rgh.extension = "EXTEND"
+        img_rgh.interpolation = "Linear"
+
+        _wire_vertex_color_multiply(nodes, links, img_alb.outputs["Color"], bsdf.inputs["Base Color"])
+        links.new(img_rgh.outputs["Color"], bsdf.inputs["Roughness"])
+        bsdf.inputs["Metallic"].default_value = 0.0
+        if "Specular IOR Level" in bsdf.inputs:
+            bsdf.inputs["Specular IOR Level"].default_value = 0.34
+        return mat
+
+    if trim_hex is not None:
+        p_alb, p_nrm, p_rgh = ensure_miniature_trimmed_cloth(tex_dir, tex_stem, cloth_hex=tint_hex, trim_hex=trim_hex)
+        tint_hex = "#FFFFFF"
+    else:
+        p_alb, p_nrm, p_rgh = ensure_miniature_texture_triplet(tex_dir, tex_stem)
+
+    tc = nodes.new("ShaderNodeTexCoord")
+    mp = nodes.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (uv_scale, uv_scale, uv_scale)
+    links.new(tc.outputs["UV"], mp.inputs["Vector"])
+
+    img_alb = nodes.new("ShaderNodeTexImage")
+    img_alb.image = _load_packed_img(p_alb, "sRGB")
+    img_alb.interpolation = "Linear"
+    links.new(mp.outputs["Vector"], img_alb.inputs["Vector"])
+
+    tint_mix = nodes.new("ShaderNodeMix")
+    tint_mix.data_type = "RGBA"
+    tint_mix.blend_type = "MULTIPLY"
+    tint_mix.inputs["Factor"].default_value = 1.0
+    tint_mix.inputs["B"].default_value = rgba(tint_hex, 1.0)
+    links.new(img_alb.outputs["Color"], tint_mix.inputs["A"])
+
+    _wire_vertex_color_multiply(nodes, links, tint_mix.outputs["Result"], bsdf.inputs["Base Color"])
+
+    img_rgh = nodes.new("ShaderNodeTexImage")
+    img_rgh.image = _load_packed_img(p_rgh, "Non-Color")
+    img_rgh.interpolation = "Linear"
+    links.new(mp.outputs["Vector"], img_rgh.inputs["Vector"])
+    if abs(roughness_scale - 1.0) > 0.01:
+        rm = nodes.new("ShaderNodeMath")
+        rm.operation = "MULTIPLY"
+        rm.use_clamp = True
+        rm.inputs[1].default_value = roughness_scale
+        links.new(img_rgh.outputs["Color"], rm.inputs[0])
+        links.new(rm.outputs["Value"], bsdf.inputs["Roughness"])
+    else:
+        links.new(img_rgh.outputs["Color"], bsdf.inputs["Roughness"])
+
+    if normal_strength > 0.01:
+        img_nrm = nodes.new("ShaderNodeTexImage")
+        img_nrm.image = _load_packed_img(p_nrm, "Non-Color")
+        img_nrm.interpolation = "Linear"
+        links.new(mp.outputs["Vector"], img_nrm.inputs["Vector"])
+        nn = nodes.new("ShaderNodeNormalMap")
+        nn.inputs["Strength"].default_value = normal_strength
+        links.new(img_nrm.outputs["Color"], nn.inputs["Color"])
+        links.new(nn.outputs["Normal"], bsdf.inputs["Normal"])
+
+    bsdf.inputs["Metallic"].default_value = metallic
+    if emission_hex and emission_strength > 0.0:
+        if "Emission Color" in bsdf.inputs:
+            bsdf.inputs["Emission Color"].default_value = rgba(emission_hex, 1.0)
+        if "Emission Strength" in bsdf.inputs:
+            bsdf.inputs["Emission Strength"].default_value = emission_strength
+    return mat
+
+
+def make_flat_material(
+    name: str,
+    hex_color: str,
+    roughness: float = 0.35,
+    metallic: float = 0.0,
+    emission_hex: str | None = None,
+    emission_strength: float = 0.0,
+) -> bpy.types.Material:
+    existing = bpy.data.materials.get(name)
+    if existing is not None:
+        return existing
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    bsdf = nodes.get("Principled BSDF") or nodes.new("ShaderNodeBsdfPrincipled")
+
+    rgb_node = nodes.new("ShaderNodeRGB")
+    rgb_node.outputs["Color"].default_value = rgba(hex_color, 1.0)
+    _wire_vertex_color_multiply(nodes, links, rgb_node.outputs["Color"], bsdf.inputs["Base Color"])
+
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["Metallic"].default_value = metallic
+    if emission_hex and emission_strength > 0.0:
+        if "Emission Color" in bsdf.inputs:
+            bsdf.inputs["Emission Color"].default_value = rgba(emission_hex, 1.0)
+        if "Emission Strength" in bsdf.inputs:
+            bsdf.inputs["Emission Strength"].default_value = emission_strength
+    return mat
+
+
+# ---------------------------------------------------------------------------
+# UV & Paint Metadata Helpers
+# ---------------------------------------------------------------------------
+
+def assign_box_uvs(bm: bmesh.types.BMesh, uv_scale: float = 1.8) -> None:
+    uv_layer = bm.loops.layers.uv.get("UVMap") or bm.loops.layers.uv.new("UVMap")
+    for f in bm.faces:
+        n = f.normal
+        ax, ay, az = abs(n.x), abs(n.y), abs(n.z)
+        for lp in f.loops:
+            co = lp.vert.co
+            if az >= ax and az >= ay:
+                u, v = co.x, co.y
+            elif ax >= ay:
+                u, v = co.y, co.z
+            else:
+                u, v = co.x, co.z
+            lp[uv_layer].uv = (u * uv_scale, v * uv_scale)
+
+
+def assign_front_face_uvs(bm: bmesh.types.BMesh, center: Sequence[float], width: float, height: float) -> None:
+    uv_layer = bm.loops.layers.uv.get("UVMap") or bm.loops.layers.uv.new("UVMap")
+    cx, cy, cz = center
+    for f in bm.faces:
+        for lp in f.loops:
+            p = lp.vert.co
+            dx = (p.x - cx) / max(0.01, width)
+            dz = (p.z - cz) / max(0.01, height)
+            u = 0.5 + dx * 0.50
+            v = 0.49 + dz * 0.49
+            if p.y > cy + width * 0.16:
+                u = 0.06 if p.x < cx else 0.94
+                v = 0.78
+            lp[uv_layer].uv = (max(0.01, min(0.99, u)), max(0.01, min(0.99, v)))
+
+
+def _set_corner_color_layer(mesh: bpy.types.Mesh, name: str, corner_rgba: np.ndarray) -> None:
+    attr = mesh.color_attributes.get(name)
+    if attr is None or attr.domain != "CORNER":
+        if attr is not None:
+            mesh.color_attributes.remove(attr)
+        attr = mesh.color_attributes.new(name=name, type="BYTE_COLOR", domain="CORNER")
+    attr.data.foreach_set("color", corner_rgba.astype(np.float32).ravel())
+
+
+def _tag_paint_meta(
+    obj: bpy.types.Object,
+    edge_hl: float = 0.18,
+    wash_str: float = 0.36,
+    zenith_hi: float = 1.00,
+    zenith_lo: float = 0.58,
+    skip_edge_hl: bool = False,
+) -> None:
+    obj["mini_edge_hl"] = float(edge_hl)
+    obj["mini_wash_str"] = float(wash_str)
+    obj["mini_zenith_hi"] = float(zenith_hi)
+    obj["mini_zenith_lo"] = float(zenith_lo)
+    obj["mini_skip_edge_hl"] = bool(skip_edge_hl)
+
+
+def _finalize_mesh_obj(
+    name: str,
+    mesh: bpy.types.Mesh,
+    material: bpy.types.Material,
+    parent: bpy.types.Object | None,
+    smooth: bool,
+    edge_hl: float,
+    wash_str: float,
+    zenith_hi: float,
+    zenith_lo: float,
+    skip_edge_hl: bool,
+) -> bpy.types.Object:
+    mesh.name = name
+    if mesh.uv_layers:
+        mesh.uv_layers[0].name = "UVMap"
+        mesh.uv_layers[0].active = True
+        mesh.uv_layers[0].active_render = True
+    if not mesh.materials:
+        mesh.materials.append(material)
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    n_loops = len(mesh.loops)
+    if n_loops > 0:
+        _set_corner_color_layer(mesh, "Color", np.ones((n_loops, 4), dtype=np.float32))
+    obj = bpy.data.objects.new(name, mesh)
+    _tag_paint_meta(obj, edge_hl, wash_str, zenith_hi, zenith_lo, skip_edge_hl)
+    bpy.context.scene.collection.objects.link(obj)
+    if parent is not None:
+        obj.parent = parent
+    return obj
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Voxel-Remesh Organic Anatomy Sculpting
+# ---------------------------------------------------------------------------
+
+def voxel_sculpt_part(
+    name: str,
+    bm: bmesh.types.BMesh,
+    material: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    voxel_size: float = 0.011,
+    smooth_iters: int = 6,
+    smooth_factor: float = 0.55,
+    decimate_ratio: float = 0.45,
+    uv_scale: float = 2.0,
+    custom_uv_fn: Callable[[bmesh.types.BMesh], None] | None = None,
+    smooth: bool = True,
+    edge_hl: float = 0.16,
+    wash_str: float = 0.36,
+    zenith_hi: float = 1.00,
+    zenith_lo: float = 0.58,
+    skip_edge_hl: bool = False,
+) -> bpy.types.Object:
+    """Fuse overlapping bmesh anatomy volumes into one organic manifold mesh via Voxel Remesh."""
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    ctrl_mesh = bpy.data.meshes.new(f"{name}_ctrl")
+    bm.to_mesh(ctrl_mesh)
+    bm.free()
+
+    tmp_obj = bpy.data.objects.new(f"{name}_tmp", ctrl_mesh)
+    tmp_obj.data.materials.append(material)
+    bpy.context.scene.collection.objects.link(tmp_obj)
+
+    rm = tmp_obj.modifiers.new("VoxelRemesh", "REMESH")
+    rm.mode = "VOXEL"
+    rm.voxel_size = voxel_size
+    rm.adaptivity = 0.0
+    rm.use_smooth_shade = True
+
+    if smooth_iters > 0:
+        sm = tmp_obj.modifiers.new("Smooth", "SMOOTH")
+        sm.factor = smooth_factor
+        sm.iterations = smooth_iters
+
+    if 0.05 < decimate_ratio < 0.99:
+        dec = tmp_obj.modifiers.new("Decimate", "DECIMATE")
+        dec.ratio = decimate_ratio
+
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    eval_obj = tmp_obj.evaluated_get(depsgraph)
+    baked_mesh = bpy.data.meshes.new_from_object(eval_obj, preserve_all_data_layers=True, depsgraph=depsgraph)
+    bpy.data.objects.remove(tmp_obj, do_unlink=True)
+    bpy.data.meshes.remove(ctrl_mesh, do_unlink=True)
+
+    # Always assign UVs AFTER voxel remesh (REMESH strips prior UV layers!)
+    bm_post = bmesh.new()
+    bm_post.from_mesh(baked_mesh)
+    bmesh.ops.recalc_face_normals(bm_post, faces=bm_post.faces)
+    if custom_uv_fn is not None:
+        custom_uv_fn(bm_post)
+    else:
+        assign_box_uvs(bm_post, uv_scale=uv_scale)
+    bm_post.to_mesh(baked_mesh)
+    bm_post.free()
+
+    return _finalize_mesh_obj(name, baked_mesh, material, parent, smooth, edge_hl, wash_str, zenith_hi, zenith_lo, skip_edge_hl)
+
+
+def build_heroic_miniature_head(
+    name: str,
+    material: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    center: Sequence[float] = (0.0, 0.0, 0.165),
+    scale: float = 1.0,
+    voxel_size: float = 0.0068,
+    decimate_ratio: float = 0.52,
+) -> bpy.types.Object:
+    """Sculpt a heroic ~4.8-head tabletop miniature head with real facial planes via Voxel Remesh."""
+    cx, cy, cz = center
+    s = scale
+    bm = bmesh.new()
+
+    def ell(off: Sequence[float], rad: Sequence[float], rot_x: float = 0.0, rot_y: float = 0.0) -> None:
+        rot = Matrix.Rotation(math.radians(rot_y), 4, "Y") @ Matrix.Rotation(math.radians(rot_x), 4, "X")
+        xf = Matrix.Translation((cx + off[0] * s, cy + off[1] * s, cz + off[2] * s)) @ rot @ Matrix.Diagonal((rad[0] * s, rad[1] * s, rad[2] * s, 1.0))
+        bmesh.ops.create_uvsphere(bm, u_segments=14, v_segments=10, radius=1.0, matrix=xf)
+
+    # Cranium vault & occiput
+    ell((0.0, 0.015, 0.042), (0.128, 0.138, 0.136))
+    # Upper brow ridge & forehead plane
+    ell((0.0, -0.068, 0.056), (0.104, 0.066, 0.064), rot_x=-10)
+    # Sculpted cheekbones / zygomatic arches
+    for sx in (-1.0, 1.0):
+        ell((sx * 0.072, -0.072, -0.014), (0.052, 0.052, 0.046), rot_y=sx * 16)
+        # Subtle eye-brow outer flare
+        ell((sx * 0.054, -0.102, 0.036), (0.036, 0.022, 0.018), rot_y=sx * -12)
+        # Tapered mandibular jawline
+        ell((sx * 0.050, -0.042, -0.078), (0.046, 0.068, 0.044), rot_x=24, rot_y=sx * -18)
+        # Tucked stylized ears
+        ell((sx * 0.126, 0.014, -0.008), (0.022, 0.032, 0.048), rot_y=sx * 14)
+    # Lower face & distinct agile pointed chin
+    ell((0.0, -0.064, -0.074), (0.072, 0.068, 0.064), rot_x=14)
+    ell((0.0, -0.098, -0.118), (0.036, 0.038, 0.032), rot_x=10)
+    # Real sculpted nasal bridge & rounded tip
+    ell((0.0, -0.126, -0.002), (0.018, 0.028, 0.038), rot_x=-20)
+    ell((0.0, -0.146, -0.030), (0.020, 0.022, 0.018))
+
+    def _uv(bm_post: bmesh.types.BMesh) -> None:
+        assign_front_face_uvs(bm_post, (cx, cy, cz - 0.008 * s), width=0.135 * s, height=0.148 * s)
+
+    return voxel_sculpt_part(
+        name=name,
+        bm=bm,
+        material=material,
+        parent=parent,
+        voxel_size=voxel_size * s,
+        smooth_iters=4,
+        smooth_factor=0.52,
+        decimate_ratio=decimate_ratio,
+        custom_uv_fn=_uv,
+        edge_hl=0.05,
+        wash_str=0.30,
+        zenith_hi=1.00,
+        zenith_lo=0.72,
+        skip_edge_hl=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Real Headless Cloth Simulation over Manifold Voxel Mannequin
+# ---------------------------------------------------------------------------
+
+def build_collision_proxy(mesh_objs: Sequence[bpy.types.Object], voxel_size: float = 0.022) -> bpy.types.Object:
+    """Create a temporary watertight COLLISION mannequin in world space for headless cloth baking."""
+    bpy.context.view_layer.update()
+    bm = bmesh.new()
+    for obj in mesh_objs:
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            continue
+        mw = obj.matrix_world
+        tmp = bmesh.new()
+        tmp.from_mesh(obj.data)
+        vmap = [bm.verts.new(mw @ v.co) for v in tmp.verts]
+        for f in tmp.faces:
+            try:
+                bm.faces.new([vmap[v.index] for v in f.verts])
+            except ValueError:
+                pass
+        tmp.free()
+
+    mesh = bpy.data.meshes.new("_MiniColProxyMesh")
+    bm.to_mesh(mesh)
+    bm.free()
+
+    proxy = bpy.data.objects.new("_MiniColProxy", mesh)
+    bpy.context.scene.collection.objects.link(proxy)
+
+    if voxel_size > 0.0:
+        rm = proxy.modifiers.new("Voxel", "REMESH")
+        rm.mode = "VOXEL"
+        rm.voxel_size = voxel_size
+        dg = bpy.context.evaluated_depsgraph_get()
+        baked = bpy.data.meshes.new_from_object(proxy.evaluated_get(dg), depsgraph=dg)
+        proxy.modifiers.remove(rm)
+        old_m = proxy.data
+        proxy.data = baked
+        bpy.data.meshes.remove(old_m)
+
+    col = proxy.modifiers.new("Collision", "COLLISION")
+    col.settings.thickness_outer = 0.012
+    col.settings.damping = 0.45
+    return proxy
+
+
+def simulate_and_bake_cloth(
+    name: str,
+    bm_cloth: bmesh.types.BMesh,
+    pin_pred: Callable[[Vector], bool],
+    collision_obj: bpy.types.Object | None,
+    material: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    frames: int = 24,
+    wind_strength: float = 45.0,
+    wind_dir: Sequence[float] = (0.35, 0.92, 0.14),
+    mass: float = 0.34,
+    stiffness: float = 14.0,
+    bending: float = 0.65,
+    distance_min: float = 0.014,
+    solidify_thickness: float = 0.014,
+    subsurf_levels: int = 1,
+    edge_hl: float = 0.20,
+    wash_str: float = 0.40,
+    zenith_hi: float = 1.00,
+    zenith_lo: float = 0.56,
+) -> bpy.types.Object:
+    """Run real Blender CLOTH + COLLISION + WIND physics headlessly via frame_set() and bake static mesh."""
+    bmesh.ops.recalc_face_normals(bm_cloth, faces=bm_cloth.faces)
+    if not bm_cloth.loops.layers.uv:
+        assign_box_uvs(bm_cloth, uv_scale=1.6)
+
+    src_mesh = bpy.data.meshes.new(f"{name}_sim_mesh")
+    bm_cloth.to_mesh(src_mesh)
+    bm_cloth.free()
+
+    sim_obj = bpy.data.objects.new(f"{name}_sim", src_mesh)
+    sim_obj.data.materials.append(material)
+    bpy.context.scene.collection.objects.link(sim_obj)
+
+    vg = sim_obj.vertex_groups.new(name="Pin")
+    for v in src_mesh.vertices:
+        if pin_pred(v.co):
+            vg.add([v.index], 1.0, "REPLACE")
+
+    cm = sim_obj.modifiers.new("Cloth", "CLOTH")
+    cm.settings.vertex_group_mass = "Pin"
+    cm.settings.mass = mass
+    cm.settings.quality = 5
+    cm.settings.tension_stiffness = stiffness
+    cm.settings.compression_stiffness = stiffness
+    cm.settings.shear_stiffness = stiffness * 0.55
+    cm.settings.bending_stiffness = bending
+    cm.settings.air_damping = 1.4
+    cm.collision_settings.use_collision = collision_obj is not None
+    cm.collision_settings.collision_quality = 4
+    cm.collision_settings.distance_min = distance_min
+    cm.collision_settings.use_self_collision = False
+    cm.point_cache.frame_start = 1
+    cm.point_cache.frame_end = frames
+
+    wind_obj = None
+    if wind_strength > 0.01:
+        wd = Vector(wind_dir).normalized()
+        w_rot = wd.to_track_quat("Z", "Y").to_euler()
+        bpy.ops.object.effector_add(type="WIND", location=(0.0, -1.2, 1.0), rotation=w_rot)
+        wind_obj = bpy.context.active_object
+        wind_obj.field.strength = wind_strength
+        wind_obj.field.flow = 0.5
+
+    scene = bpy.context.scene
+    scene.frame_start = 1
+    scene.frame_end = frames
+    for f in range(1, frames + 1):
+        scene.frame_set(f)
+
+    # Capture draped geometry
+    dg = bpy.context.evaluated_depsgraph_get()
+    draped_mesh = bpy.data.meshes.new_from_object(sim_obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+
+    # Clean up simulation helper objects before solidification
+    bpy.data.objects.remove(sim_obj, do_unlink=True)
+    bpy.data.meshes.remove(src_mesh, do_unlink=True)
+    if wind_obj is not None:
+        bpy.data.objects.remove(wind_obj, do_unlink=True)
+    scene.frame_set(1)
+
+    # Transform world-space draped vertices into parent's local space
+    if parent is not None:
+        bpy.context.view_layer.update()
+        inv_mw = parent.matrix_world.inverted_safe()
+        for v in draped_mesh.vertices:
+            v.co = inv_mw @ v.co
+
+    # Solidify + Subsurf for crisp miniature resin cloth thickness & smooth folds
+    post_obj = bpy.data.objects.new(f"{name}_post", draped_mesh)
+    post_obj.data.materials.append(material)
+    scene.collection.objects.link(post_obj)
+
+    if solidify_thickness > 0.0:
+        sol = post_obj.modifiers.new("Solidify", "SOLIDIFY")
+        sol.thickness = solidify_thickness
+        sol.offset = 0.0
+
+    if subsurf_levels > 0:
+        sub = post_obj.modifiers.new("Subsurf", "SUBSURF")
+        sub.levels = subsurf_levels
+        sub.render_levels = subsurf_levels
+
+    dg2 = bpy.context.evaluated_depsgraph_get()
+    final_mesh = bpy.data.meshes.new_from_object(post_obj.evaluated_get(dg2), preserve_all_data_layers=True, depsgraph=dg2)
+    bpy.data.objects.remove(post_obj, do_unlink=True)
+    bpy.data.meshes.remove(draped_mesh, do_unlink=True)
+
+    return _finalize_mesh_obj(name, final_mesh, material, parent, True, edge_hl, wash_str, zenith_hi, zenith_lo, False)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: Shrinkwrap Conformal Gear & Armor Fitting
+# ---------------------------------------------------------------------------
+
+def shrinkwrap_gear_part(
+    name: str,
+    bm: bmesh.types.BMesh,
+    target_obj: bpy.types.Object,
+    material: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    offset: float = 0.008,
+    solidify_thickness: float = 0.015,
+    bevel_width: float = 0.0025,
+    subsurf_levels: int = 1,
+    uv_scale: float = 2.4,
+    edge_hl: float = 0.24,
+    wash_str: float = 0.38,
+    zenith_hi: float = 1.00,
+    zenith_lo: float = 0.56,
+) -> bpy.types.Object:
+    """Conform straps, belts, baldrics, pauldrons & cuffs tightly onto target_obj via SHRINKWRAP."""
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    if not bm.loops.layers.uv:
+        assign_box_uvs(bm, uv_scale=uv_scale)
+
+    ctrl = bpy.data.meshes.new(f"{name}_ctrl")
+    bm.to_mesh(ctrl)
+    bm.free()
+
+    tmp = bpy.data.objects.new(f"{name}_tmp", ctrl)
+    tmp.data.materials.append(material)
+    bpy.context.scene.collection.objects.link(tmp)
+
+    sw = tmp.modifiers.new("Shrinkwrap", "SHRINKWRAP")
+    sw.target = target_obj
+    sw.wrap_method = "NEAREST_SURFACEPOINT"
+    sw.wrap_mode = "OUTSIDE_SURFACE"
+    sw.offset = offset
+
+    if solidify_thickness > 0.0:
+        sol = tmp.modifiers.new("Solidify", "SOLIDIFY")
+        sol.thickness = solidify_thickness
+        sol.offset = 1.0
+
+    if bevel_width > 0.0:
+        bv = tmp.modifiers.new("Bevel", "BEVEL")
+        bv.width = bevel_width
+        bv.segments = 2
+        bv.limit_method = "ANGLE"
+        bv.angle_limit = math.radians(32.0)
+
+    if subsurf_levels > 0:
+        sub = tmp.modifiers.new("Subsurf", "SUBSURF")
+        sub.levels = subsurf_levels
+        sub.render_levels = subsurf_levels
+
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    baked = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+    bpy.data.objects.remove(tmp, do_unlink=True)
+    bpy.data.meshes.remove(ctrl, do_unlink=True)
+
+    if parent is not None:
+        inv_mw = parent.matrix_world.inverted_safe()
+        for v in baked.vertices:
+            v.co = inv_mw @ v.co
+
+    return _finalize_mesh_obj(name, baked, material, parent, True, edge_hl, wash_str, zenith_hi, zenith_lo, False)
+
+
+def finish_hard_surface_part(
+    name: str,
+    bm: bmesh.types.BMesh,
+    material: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    subsurf_levels: int = 0,
+    solidify_thickness: float = 0.0,
+    bevel_width: float = 0.0,
+    smooth: bool = True,
+    uv_scale: float = 2.4,
+    edge_hl: float = 0.24,
+    wash_str: float = 0.34,
+    zenith_hi: float = 1.00,
+    zenith_lo: float = 0.58,
+    skip_edge_hl: bool = False,
+) -> bpy.types.Object:
+    """Standard modifier-baked hard-surface / prop part (weapons, buckles, vials, rings, hair locks)."""
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    if not bm.loops.layers.uv:
+        assign_box_uvs(bm, uv_scale=uv_scale)
+
+    ctrl = bpy.data.meshes.new(f"{name}_ctrl")
+    bm.to_mesh(ctrl)
+    bm.free()
+
+    tmp = bpy.data.objects.new(f"{name}_tmp", ctrl)
+    tmp.data.materials.append(material)
+    bpy.context.scene.collection.objects.link(tmp)
+
+    if bevel_width > 0.0:
+        bv = tmp.modifiers.new("Bevel", "BEVEL")
+        bv.width = bevel_width
+        bv.segments = 2
+        bv.limit_method = "ANGLE"
+        bv.angle_limit = math.radians(32.0)
+
+    if solidify_thickness > 0.0:
+        sol = tmp.modifiers.new("Solidify", "SOLIDIFY")
+        sol.thickness = solidify_thickness
+        sol.offset = 0.0
+
+    if subsurf_levels > 0:
+        sub = tmp.modifiers.new("Subsurf", "SUBSURF")
+        sub.levels = subsurf_levels
+        sub.render_levels = subsurf_levels
+
+    dg = bpy.context.evaluated_depsgraph_get()
+    baked = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+    bpy.data.objects.remove(tmp, do_unlink=True)
+    bpy.data.meshes.remove(ctrl, do_unlink=True)
+
+    return _finalize_mesh_obj(name, baked, material, parent, smooth, edge_hl, wash_str, zenith_hi, zenith_lo, skip_edge_hl)
+
+
+# ---------------------------------------------------------------------------
+# Stage 4: Whole-Character BVHTree Oil-Wash AO + 'Eavy Metal Edge Highlight Bake
+# ---------------------------------------------------------------------------
+
+def _fibonacci_hemisphere_dirs(count: int = 32) -> list[Vector]:
+    dirs: list[Vector] = []
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    for i in range(count):
+        z = (i + 0.5) / count
+        r = math.sqrt(max(0.0, 1.0 - z * z))
+        theta = golden * i
+        dirs.append(Vector((math.cos(theta) * r, math.sin(theta) * r, z)).normalized())
+    return dirs
+
+
+def bake_miniature_paint_job(
+    root_objs: Sequence[bpy.types.Object],
+    ray_count: int = 32,
+    max_ao_dist: float = 0.26,
+) -> None:
+    """Bake true whole-character BVHTree raycast oil-wash AO + convex edge highlights to COLOR_0."""
+    bpy.context.view_layer.update()
+    all_objs = [o for o in collect_hierarchy(root_objs) if o.type == "MESH" and o.data is not None]
+    if not all_objs:
+        return
+
+    combined_bm = bmesh.new()
+    z_min, z_max = 1e9, -1e9
+    for obj in all_objs:
+        mw = obj.matrix_world
+        tmp = bmesh.new()
+        tmp.from_mesh(obj.data)
+        vmap = []
+        for v in tmp.verts:
+            wv = mw @ v.co
+            vmap.append(combined_bm.verts.new(wv))
+            if wv.z < z_min:
+                z_min = wv.z
+            if wv.z > z_max:
+                z_max = wv.z
+        for f in tmp.faces:
+            try:
+                combined_bm.faces.new([vmap[v.index] for v in f.verts])
+            except ValueError:
+                pass
+        tmp.free()
+
+    bvh = BVHTree.FromBMesh(combined_bm, epsilon=1e-5)
+    combined_bm.free()
+
+    height_span = max(0.25, z_max - z_min)
+    local_dirs = _fibonacci_hemisphere_dirs(ray_count)
+
+    for obj in all_objs:
+        mesh = obj.data
+        mw = obj.matrix_world
+        mw_n = mw.to_3x3().inverted_safe().transposed()
+
+        edge_hl = float(obj.get("mini_edge_hl", 0.18))
+        wash_str = float(obj.get("mini_wash_str", 0.36))
+        zen_hi = float(obj.get("mini_zenith_hi", 1.00))
+        zen_lo = float(obj.get("mini_zenith_lo", 0.58))
+        skip_edge = bool(obj.get("mini_skip_edge_hl", False))
+
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        bm.normal_update()
+
+        vert_col = np.ones((len(bm.verts), 4), dtype=np.float32)
+
+        for v in bm.verts:
+            vw = mw @ v.co
+            nw = mw_n @ v.normal
+            if nw.length > 1e-5:
+                nw.normalize()
+            else:
+                nw = Vector((0.0, 0.0, 1.0))
+
+            ref = Vector((1.0, 0.0, 0.0)) if abs(nw.x) < 0.8 else Vector((0.0, 1.0, 0.0))
+            tan = ref.cross(nw).normalized()
+            bit = nw.cross(tan).normalized()
+
+            origin = vw + nw * 0.004
+            occluded = 0.0
+            for ld in local_dirs:
+                rd = tan * ld.x + bit * ld.y + nw * ld.z
+                hit, _hn, _idx, dist = bvh.ray_cast(origin, rd, max_ao_dist)
+                if hit is not None and dist is not None:
+                    w = 1.0 - (dist / max_ao_dist)
+                    occluded += w * w
+
+            ao = max(0.0, min(1.0, 1.0 - (occluded / ray_count) * 2.25 * (wash_str / 0.36)))
+
+            curv = 0.0
+            if v.link_edges:
+                s = 0.0
+                for e in v.link_edges:
+                    ov = e.other_vert(v)
+                    d = ov.co - v.co
+                    dl = d.length
+                    if dl > 1e-5:
+                        s += (d / dl).dot(v.normal)
+                curv = -s / len(v.link_edges)
+
+            ridge = 0.0 if skip_edge else max(0.0, min(1.0, (curv - 0.055) * 3.0))
+            crease = max(0.0, min(1.0, (-curv - 0.035) * 2.6))
+
+            ht = max(0.0, min(1.0, (vw.z - z_min) / height_span))
+            zen = (0.5 + 0.5 * nw.z) * 0.62 + ht * 0.38
+            zen_val = zen_lo + (zen_hi - zen_lo) * zen
+
+            val = zen_val * (0.60 + 0.40 * ao) * (1.0 - crease * wash_str * 0.70)
+            val += ridge * edge_hl
+
+            shadow_amt = max(0.0, min(1.0, 1.0 - ao * 0.74 - zen * 0.26))
+            r = val * (1.02 + 0.05 * ridge - 0.09 * shadow_amt)
+            g = val * (1.00 + 0.02 * ridge - 0.06 * shadow_amt)
+            b = val * (0.98 - 0.02 * ridge + 0.10 * shadow_amt)
+
+            vert_col[v.index] = (
+                max(0.28, min(1.0, r)),
+                max(0.26, min(1.0, g)),
+                max(0.32, min(1.0, b)),
+                1.0,
+            )
+
+        bm.free()
+
+        n_loops = len(mesh.loops)
+        loop_vi = np.empty(n_loops, dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", loop_vi)
+        _set_corner_color_layer(mesh, "Color", vert_col[loop_vi])
+
+
+# ---------------------------------------------------------------------------
+# Reusable Geometry Builders (Hair Locks, Cloth Grids, Lofts)
+# ---------------------------------------------------------------------------
+
+def add_anatomical_loft(
+    bm: bmesh.types.BMesh,
+    sections: Sequence[tuple[Sequence[float], float, float, float, float]],
+    segs: int = 16,
+    cap_start: bool = True,
+    cap_end: bool = True,
+) -> None:
+    if len(sections) < 2:
+        return
+    rings = []
+    for center, rx, ry, rot_x, rot_y in sections:
+        rot = Matrix.Rotation(math.radians(rot_y), 4, "Y") @ Matrix.Rotation(math.radians(rot_x), 4, "X")
+        c = Vector(center)
+        rv = []
+        for s in range(segs):
+            ang = (s / segs) * math.tau
+            rv.append(bm.verts.new(c + (rot @ Vector((math.cos(ang) * rx, math.sin(ang) * ry, 0.0)))))
+        rings.append(rv)
+    for i in range(len(rings) - 1):
+        ra, rb = rings[i], rings[i + 1]
+        for s in range(segs):
+            sn = (s + 1) % segs
+            bm.faces.new((ra[s], ra[sn], rb[sn], rb[s]))
+    if cap_start:
+        bm.faces.new(list(reversed(rings[0])))
+    if cap_end:
+        bm.faces.new(rings[-1])
+
+
+def add_sculpted_hair_strand(
+    bm: bmesh.types.BMesh,
+    centerline: Sequence[Sequence[float]],
+    widths: Sequence[float],
+    thicknesses: Sequence[float],
+    roll_deg: float = 0.0,
+) -> None:
+    n = len(centerline)
+    if n < 2:
+        return
+    uv_layer = bm.loops.layers.uv.get("UVMap") or bm.loops.layers.uv.new("UVMap")
+    pts = [Vector(p) for p in centerline]
+    profile = [(0.0, 0.72), (0.50, 0.12), (0.32, -0.35), (0.0, -0.26), (-0.32, -0.35), (-0.50, 0.12)]
+    rings = []
+    for i in range(n):
+        t_vec = (pts[min(n - 1, i + 1)] - pts[max(0, i - 1)]).normalized()
+        ref = Vector((0.0, -1.0, 0.0)) if abs(t_vec.y) < 0.85 else Vector((1.0, 0.0, 0.0))
+        side_v = t_vec.cross(ref).normalized()
+        out_v = side_v.cross(t_vec).normalized()
+        if out_v.y > 0.25 and abs(pts[i].y) < 0.18:
+            out_v = -out_v
+            side_v = -side_v
+        if abs(roll_deg) > 0.1:
+            rr = math.radians(roll_deg)
+            cs, sn = math.cos(rr), math.sin(rr)
+            side_v, out_v = side_v * cs + out_v * sn, -side_v * sn + out_v * cs
+        w = widths[min(i, len(widths) - 1)]
+        th = thicknesses[min(i, len(thicknesses) - 1)]
+        rings.append([bm.verts.new(pts[i] + side_v * (px * w) + out_v * (py * th)) for px, py in profile])
+
+    m = len(profile)
+    for i in range(n - 1):
+        v0, v1 = 1.0 - (i / (n - 1)), 1.0 - ((i + 1) / (n - 1))
+        ra, rb = rings[i], rings[i + 1]
+        for s in range(m):
+            sn = (s + 1) % m
+            f = bm.faces.new((ra[s], ra[sn], rb[sn], rb[s]))
+            for lp, uv in zip(f.loops, ((s / m, v0), ((s + 1) / m, v0), ((s + 1) / m, v1), (s / m, v1))):
+                lp[uv_layer].uv = uv
+    bm.faces.new(list(reversed(rings[0])))
+    bm.faces.new(rings[-1])
+
+
+def build_hem_uv_cloth_sheet(
+    bm: bmesh.types.BMesh,
+    rows_pts: Sequence[Sequence[Sequence[float]]],
+    wrap_closed: bool = False,
+) -> None:
+    """Create a quad cloth grid with hem-aligned UVs (v=1 at row 0/pinned top, v=0 at last row/hem)."""
+    uv_layer = bm.loops.layers.uv.get("UVMap") or bm.loops.layers.uv.new("UVMap")
+    n_rows = len(rows_pts)
+    n_cols = len(rows_pts[0])
+    v_grid = [[bm.verts.new(p) for p in row] for row in rows_pts]
+    max_c = n_cols if wrap_closed else (n_cols - 1)
+    for r in range(n_rows - 1):
+        v0 = 1.0 - (r / (n_rows - 1))
+        v1 = 1.0 - ((r + 1) / (n_rows - 1))
+        for c in range(max_c):
+            cn = (c + 1) % n_cols if wrap_closed else (c + 1)
+            u0 = c / max_c
+            u1 = (c + 1) / max_c
+            f = bm.faces.new((v_grid[r][c], v_grid[r][cn], v_grid[r + 1][cn], v_grid[r + 1][c]))
+            for lp, uv in zip(f.loops, ((u0, v0), (u1, v0), (u1, v1), (u0, v1))):
+                lp[uv_layer].uv = uv
+
+
+# ---------------------------------------------------------------------------
+# 4-Angle 768x768 Studio Miniature Turntable Renderer
+# ---------------------------------------------------------------------------
+
+def render_miniature_turntable(
+    root_objs: Sequence[bpy.types.Object],
+    out_dir: Path,
+    prefix: str,
+    size: int = 768,
+) -> list[Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scene = bpy.context.scene
+    all_objs = collect_hierarchy(root_objs)
+
+    min_v = Vector((1e9, 1e9, 1e9))
+    max_v = Vector((-1e9, -1e9, -1e9))
+    bpy.context.view_layer.update()
+    for o in all_objs:
+        if o.type != "MESH":
+            continue
+        for corner in o.bound_box:
+            wc = o.matrix_world @ Vector(corner)
+            min_v.x, min_v.y, min_v.z = min(min_v.x, wc.x), min(min_v.y, wc.y), min(min_v.z, wc.z)
+            max_v.x, max_v.y, max_v.z = max(max_v.x, wc.x), max(max_v.y, wc.y), max(max_v.z, wc.z)
+
+    height = max(0.8, max_v.z - min_v.z)
+    span = max(0.8, (max_v - min_v).length)
+    center = (min_v + max_v) * 0.5
+
+    temp_objs: list[bpy.types.Object] = []
+
+    # Render-only brass-rimmed slate miniature display plinth
+    bm_plinth = bmesh.new()
+    bmesh.ops.create_cone(bm_plinth, cap_ends=True, cap_tris=False, segments=48, radius1=0.64, radius2=0.58, depth=0.09, matrix=Matrix.Translation((0.0, 0.0, min_v.z - 0.045)))
+    m_plinth = bpy.data.materials.new("TT_SlatePlinth")
+    m_plinth.use_nodes = True
+    pbsdf = m_plinth.node_tree.nodes.get("Principled BSDF")
+    if pbsdf:
+        pbsdf.inputs["Base Color"].default_value = rgba("#242934", 1.0)
+        pbsdf.inputs["Roughness"].default_value = 0.62
+        pbsdf.inputs["Metallic"].default_value = 0.08
+    mesh_plinth = bpy.data.meshes.new("TT_PlinthMesh")
+    bm_plinth.to_mesh(mesh_plinth)
+    bm_plinth.free()
+    for p in mesh_plinth.polygons:
+        p.use_smooth = True
+    plinth_obj = bpy.data.objects.new("TT_Plinth", mesh_plinth)
+    plinth_obj.data.materials.append(m_plinth)
+    scene.collection.objects.link(plinth_obj)
+    temp_objs.append(plinth_obj)
+
+    bm_rim = bmesh.new()
+    bmesh.ops.create_cone(bm_rim, cap_ends=False, cap_tris=False, segments=48, radius1=0.605, radius2=0.585, depth=0.018, matrix=Matrix.Translation((0.0, 0.0, min_v.z - 0.009)))
+    m_rim = bpy.data.materials.new("TT_BrassRim")
+    m_rim.use_nodes = True
+    rbsdf = m_rim.node_tree.nodes.get("Principled BSDF")
+    if rbsdf:
+        rbsdf.inputs["Base Color"].default_value = rgba("#C4963F", 1.0)
+        rbsdf.inputs["Roughness"].default_value = 0.28
+        rbsdf.inputs["Metallic"].default_value = 0.88
+    mesh_rim = bpy.data.meshes.new("TT_BrassRimMesh")
+    bm_rim.to_mesh(mesh_rim)
+    bm_rim.free()
+    for p in mesh_rim.polygons:
+        p.use_smooth = True
+    rim_obj = bpy.data.objects.new("TT_BrassRim", mesh_rim)
+    rim_obj.data.materials.append(m_rim)
+    scene.collection.objects.link(rim_obj)
+    temp_objs.append(rim_obj)
+
+    def _add_area(lname, energy, lsize, color, loc, target):
+        ld = bpy.data.lights.new(lname, type="AREA")
+        ld.energy = energy
+        ld.size = lsize
+        ld.color = color
+        lo = bpy.data.objects.new(lname, ld)
+        lo.location = loc
+        lo.rotation_euler = (target - loc).to_track_quat("-Z", "Y").to_euler()
+        scene.collection.objects.link(lo)
+        temp_objs.append(lo)
+
+    _add_area("TT_Key", 210.0, 2.0, (1.0, 0.94, 0.84), center + Vector((2.1, -2.6, 2.5)), center)
+    _add_area("TT_Fill", 78.0, 3.0, (0.74, 0.85, 1.0), center + Vector((-2.8, -1.8, 1.4)), center)
+    _add_area("TT_Rim", 175.0, 1.6, (0.84, 0.92, 1.0), center + Vector((-1.9, 2.6, 2.2)), center)
+
+    world = bpy.data.worlds.new("TT_World")
+    world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs["Color"].default_value = (0.09, 0.11, 0.16, 1.0)
+        bg.inputs["Strength"].default_value = 0.72
+    scene.world = world
+
+    cam_data = bpy.data.cameras.new("TT_Cam")
+    cam_data.lens = 64.0
+    cam = bpy.data.objects.new("TT_Cam", cam_data)
+    scene.collection.objects.link(cam)
+    scene.camera = cam
+    temp_objs.append(cam)
+
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.resolution_x = size
+    scene.render.resolution_y = size
+    scene.render.film_transparent = False
+    scene.render.image_settings.file_format = "PNG"
+    try:
+        scene.view_settings.view_transform = "AgX"
+    except Exception:
+        scene.view_settings.view_transform = "Filmic"
+
+    head_target = Vector((0.0, -0.02, min_v.z + height * 0.81))
+    full_target = Vector((0.0, 0.0, min_v.z + height * 0.49))
+    shots = [
+        (f"{prefix}_front34.png", full_target + Vector((span * 0.56, -span * 1.44, span * 0.22)), full_target),
+        (f"{prefix}_closeup.png", head_target + Vector((0.24, -0.82, 0.08)), head_target),
+        (f"{prefix}_back34.png", full_target + Vector((-span * 0.66, span * 1.40, span * 0.26)), full_target),
+        (f"{prefix}_side.png", full_target + Vector((-span * 1.48, -span * 0.22, span * 0.18)), full_target),
+    ]
+
+    rendered: list[Path] = []
+    for fname, cpos, tgt in shots:
+        cam.location = cpos
+        cam.rotation_euler = (tgt - cpos).to_track_quat("-Z", "Y").to_euler()
+        out_p = out_dir / fname
+        scene.render.filepath = str(out_p)
+        bpy.ops.render.render(write_still=True)
+        rendered.append(out_p)
+
+    for obj in temp_objs:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    return rendered
