@@ -565,9 +565,9 @@ def make_miniature_material(
 
 def make_resin_grey_material(
     name: str = "mini_resin_grey",
-    base_hex: str = "#808690",
-    roughness: float = 0.44,
-    specular_ior: float = 0.50,
+    base_hex: str = "#747A84",
+    roughness: float = 0.74,
+    specular_ior: float = 0.25,
 ) -> bpy.types.Material:
     """Pure unpainted tabletop D&D grey-resin material with COLOR_0 crevice/edge shading."""
     existing = bpy.data.materials.get(name)
@@ -620,34 +620,6 @@ def make_flat_material(
             bsdf.inputs["Emission Color"].default_value = rgba(emission_hex, 1.0)
         if "Emission Strength" in bsdf.inputs:
             bsdf.inputs["Emission Strength"].default_value = emission_strength
-    return mat
-
-
-def make_resin_grey_material(
-    name: str = "mini_resin_grey",
-    base_hex: str = "#808690",
-    roughness: float = 0.44,
-    specular_ior: float = 0.50,
-) -> bpy.types.Material:
-    """Pure unpainted tabletop D&D grey-resin material with COLOR_0 crevice/edge shading."""
-    existing = bpy.data.materials.get(name)
-    if existing is not None:
-        return existing
-    mat = bpy.data.materials.new(name=name)
-    mat.use_nodes = True
-    nt = mat.node_tree
-    nodes = nt.nodes
-    links = nt.links
-    bsdf = nodes.get("Principled BSDF") or nodes.new("ShaderNodeBsdfPrincipled")
-
-    rgb_node = nodes.new("ShaderNodeRGB")
-    rgb_node.outputs["Color"].default_value = rgba(base_hex, 1.0)
-    _wire_vertex_color_multiply(nodes, links, rgb_node.outputs["Color"], bsdf.inputs["Base Color"])
-
-    bsdf.inputs["Roughness"].default_value = roughness
-    bsdf.inputs["Metallic"].default_value = 0.0
-    if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = specular_ior
     return mat
 
 
@@ -1258,7 +1230,7 @@ def bake_miniature_paint_job(
                         s += (d / dl).dot(v.normal)
                 curv = -s / len(v.link_edges)
 
-            ridge = 0.0 if skip_edge else max(0.0, min(1.0, (curv - 0.055) * 3.0))
+            ridge = 0.0 if skip_edge else max(0.0, min(0.80, (curv - 0.080) * 2.1))
             crease = max(0.0, min(1.0, (-curv - 0.035) * 2.6))
 
             ht = max(0.0, min(1.0, (vw.z - z_min) / height_span))
@@ -1266,22 +1238,27 @@ def bake_miniature_paint_job(
             zen_val = zen_lo + (zen_hi - zen_lo) * zen
 
             val = zen_val * (0.60 + 0.40 * ao) * (1.0 - crease * wash_str * 0.70)
-            val += ridge * edge_hl
+            val += ridge * edge_hl * (0.30 + 0.70 * ao)
 
             if monochrome_wash:
                 r = g = b = val
+                vert_col[v.index] = (
+                    max(0.30, min(0.92, r)),
+                    max(0.30, min(0.92, g)),
+                    max(0.30, min(0.92, b)),
+                    1.0,
+                )
             else:
                 shadow_amt = max(0.0, min(1.0, 1.0 - ao * 0.74 - zen * 0.26))
                 r = val * (1.02 + 0.05 * ridge - 0.09 * shadow_amt)
                 g = val * (1.00 + 0.02 * ridge - 0.06 * shadow_amt)
                 b = val * (0.98 - 0.02 * ridge + 0.10 * shadow_amt)
-
-            vert_col[v.index] = (
-                max(0.28, min(1.0, r)),
-                max(0.28 if monochrome_wash else 0.26, min(1.0, g)),
-                max(0.30 if monochrome_wash else 0.32, min(1.0, b)),
-                1.0,
-            )
+                vert_col[v.index] = (
+                    max(0.28, min(1.0, r)),
+                    max(0.26, min(1.0, g)),
+                    max(0.32, min(1.0, b)),
+                    1.0,
+                )
 
         bm.free()
 
@@ -1375,7 +1352,7 @@ def build_sculpted_dnd_head(
     head_obj = voxel_sculpt_part(
         name=name, bm=bm, material=material, parent=parent,
         voxel_size=voxel_size * s, smooth_iters=2, smooth_factor=0.35, decimate_ratio=decimate_ratio,
-        uv_scale=2.4, edge_hl=0.22, wash_str=0.42, zenith_hi=1.00, zenith_lo=0.58,
+        uv_scale=2.4, edge_hl=0.08, wash_str=0.42, zenith_hi=1.00, zenith_lo=0.58,
     )
 
     bm_eyes = bmesh.new()
@@ -1428,7 +1405,7 @@ def build_sculpted_dnd_head(
 
     eye_obj = finish_hard_surface_part(
         f"{name}_Eyes", bm_eyes, material, parent=parent,
-        subsurf_levels=1, edge_hl=0.28, wash_str=0.46, zenith_hi=1.00, zenith_lo=0.52,
+        subsurf_levels=1, edge_hl=0.10, wash_str=0.46, zenith_hi=1.00, zenith_lo=0.52,
     )
     return head_obj, [eye_obj]
 
@@ -1488,7 +1465,7 @@ def build_sculpted_dnd_hood(
     return finish_hard_surface_part(
         name=name, bm=bm, material=material, parent=parent,
         solidify_thickness=0.018 * s, subsurf_levels=1, uv_scale=2.4,
-        edge_hl=0.26, wash_str=0.46, zenith_hi=1.00, zenith_lo=0.52,
+        edge_hl=0.12, wash_str=0.46, zenith_hi=1.00, zenith_lo=0.52,
     )
 
 
