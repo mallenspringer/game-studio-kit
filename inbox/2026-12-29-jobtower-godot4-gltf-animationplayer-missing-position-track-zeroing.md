@@ -23,11 +23,11 @@ Two interacting defaults caused this:
 2. Godot 4.7.2's `AnimationMixer` (`AnimationPlayer`) caches every track path referenced by *any* animation in the library. When switching to a clip that omits a cached track and no `"RESET"` animation exists, Godot resets that property to its type default (`Vector3.Zero`), overriding the node's initial scene transform.
 
 ## Verified Solution / Pattern
-Synthesize a `"RESET"` animation on the Godot side — empirically, Blender 5.2's glTF exporter still strips constant `BodyRoot.translation` channels from idle clips even with `export_optimize_animation_size=False`, so **Godot runtime `"RESET"` synthesis is the reliable fix**:
+**Warning — do NOT add unused `Position3D` tracks to a synthesized `"RESET"` animation!** In Godot 4.7.2, `AnimationPlayer.Seek(t, true)` does **not** fall back to `"RESET"` tracks for properties missing from the active clip; instead, adding `Position3D` tracks for static limbs (`LeftArm`, `RightArm`, `LeftLeg`, `RightLeg`, `HeadPart`) into `"RESET"` registers those paths in `AnimationMixer`'s cache with default **`Vector3.Zero`**, which **collapses every shoulder, head, and leg to `(0, 0, 0)`** on clips that only rotate them!
 
-1. **Godot 4.7 Runtime (`AnimationPlayer`):** On instantiation, if `!ap.HasAnimation("RESET")`, synthesize a `"RESET"` animation (`Length = 0.001f`) inside `ap.GetAnimationLibrary("")` containing `Position3D` and `Rotation3D` tracks at `t = 0` capturing every rig pivot's initial rest `Position` and `Quaternion`. (Verified empirically in Godot 4.7.2: `idle_short` `body.pos.y` jumped from `0.0` to `0.808` across `walk`/`run`/`idle_short` transitions!)
-2. **Blender 5.2 Export Safety:** Pass `export_optimize_animation_size=False` when exporting NLA tracks and keyframe `location` + `rotation_euler` on every rig pivot in each clip.
-3. **Defensive Grounding Guard:** After `ap.Seek(t, update: true)`, verify `BodyRoot.Position` hasn't collapsed to zero when `BodyBasePos.LengthSquared() > 0.01f`.
+The verified bulletproof fix is **two clean rules**:
+1. **Blender NLA Authoring (`push_clip_to_nla`):** Set `track.mute = True` immediately after creating each NLA track AND restore every pivot's `location = base_loc[p].copy()` and `rotation_euler = base_rot[p]`. Otherwise, Blender's depsgraph evaluates unmuted tracks when `ad.action = None`, bleeding the previous clip (e.g., `run`'s crouch and `40°` arm swing) into subsequent clips and the exported GLB rest pose. Blender 5.2's `export_animation_mode="NLA_TRACKS"` still exports muted tracks cleanly.
+2. **Godot 4.7 Runtime (`TrySampleAnim`):** Record every pivot's initial rest `BasePos` and `BaseRot` on load (do **not** synthesize `"RESET"` with limb `Position3D` tracks). Immediately before calling `ap.Seek(t, update: true)`, reset every pivot to `(BasePos, BaseRot)` so omitted tracks never keep stale poses. Right after `Seek`, guard `BodyRoot.Position` against `(0, 0, 0)` zeroing (`if (BodyRoot.Position.LengthSquared() < 0.001f) BodyRoot.Position = BodyBasePos;`) and keep static limb pivots at their exact `BasePos`.
 
 ## Promotion Notes
 - **Reusable across games?** Yes

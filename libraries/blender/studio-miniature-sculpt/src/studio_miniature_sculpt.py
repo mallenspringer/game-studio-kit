@@ -1878,7 +1878,13 @@ def push_clip_to_nla(
         track.name = clip_name
         strip = track.strips.new(clip_name, 0, act)
         strip.frame_start = 0
+        # Mute track so NLA never bleeds into subsequent clips or the exported GLB rest pose
+        # (Blender 5.2 glTF export_animation_mode='NLA_TRACKS' still exports muted tracks cleanly).
+        track.mute = True
         ad.action = None
+        # Always restore exact rest transform so subsequent clips capture true base_loc/base_rot
+        p.location = bl.copy()
+        p.rotation_euler = br
 
 
 LOCOMOTION_PRESETS: dict[str, dict[str, float]] = {
