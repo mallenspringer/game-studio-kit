@@ -1825,3 +1825,229 @@ def render_miniature_turntable(
     for obj in temp_objs:
         bpy.data.objects.remove(obj, do_unlink=True)
     return rendered
+
+
+# ---------------------------------------------------------------------------
+# Stage 5: Parametric Humanoid Locomotion (Richard Williams 8-Phase Cycles)
+# ---------------------------------------------------------------------------
+
+def _set_autoclamped_handles(action: bpy.types.Action) -> None:
+    """Safely set AUTO_CLAMPED Bezier handles across Blender 4.x/5.2 layered actions."""
+    fcurves = getattr(action, "fcurves", None)
+    if fcurves is None:
+        return
+    for fc in fcurves:
+        for kp in fc.keyframe_points:
+            kp.interpolation = "BEZIER"
+            kp.handle_left_type = "AUTO_CLAMPED"
+            kp.handle_right_type = "AUTO_CLAMPED"
+
+
+def push_clip_to_nla(
+    clip_name: str,
+    pivots: Sequence[bpy.types.Object],
+    base_loc: dict[bpy.types.Object, Vector],
+    base_rot: dict[bpy.types.Object, tuple[float, float, float]],
+    keyframes: dict[int, dict[bpy.types.Object, tuple[tuple[float, float, float], tuple[float, float, float]]]],
+) -> None:
+    """Create a fresh multi-pivot Action, keyframe it, and push onto a shared-name NLA track.
+
+    Always writes explicit location & rotation keys per frame so Blender's glTF exporter
+    preserves constant rest channels (with export_optimize_animation_size=False) and Godot 4
+    never resets missing tracks to (0, 0, 0).
+    """
+    frames_sorted = sorted(keyframes.keys())
+    for p in pivots:
+        ad = p.animation_data_create()
+        act = bpy.data.actions.new(name=f"{clip_name}_{p.name}")
+        ad.action = act
+        bl = base_loc[p]
+        br = base_rot[p]
+        for frame in frames_sorted:
+            dloc, drot = keyframes[frame].get(p, ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)))
+            p.location = (bl.x + dloc[0], bl.y + dloc[1], bl.z + dloc[2])
+            p.rotation_euler = (
+                br[0] + math.radians(drot[0]),
+                br[1] + math.radians(drot[1]),
+                br[2] + math.radians(drot[2]),
+            )
+            p.keyframe_insert(data_path="location", frame=frame)
+            p.keyframe_insert(data_path="rotation_euler", frame=frame)
+        _set_autoclamped_handles(act)
+        track = ad.nla_tracks.new()
+        track.name = clip_name
+        strip = track.strips.new(clip_name, 0, act)
+        strip.frame_start = 0
+        ad.action = None
+
+
+LOCOMOTION_PRESETS: dict[str, dict[str, float]] = {
+    "agile_rogue": {
+        "walk_lean": 4.5, "walk_bob_dn": -0.022, "walk_bob_up": 0.020,
+        "walk_twist": 6.0, "walk_hip_fwd": -20.0, "walk_hip_back": 20.0,
+        "walk_knee_pass": 42.0, "walk_arm_swing": 16.0, "walk_elbow_base": -10.0, "walk_elbow_swing": 10.0,
+        "walk_cloak": 11.0,
+        "run_lean": 18.0, "run_drop": -0.032, "run_bob_dn": -0.070, "run_bob_up": 0.018,
+        "run_twist": 13.0, "run_hip_fwd": -38.0, "run_hip_back": 34.0,
+        "run_knee_kick": 76.0, "run_arm_fwd": -44.0, "run_arm_back": 40.0,
+        "run_elbow_base": -54.0, "run_elbow_swing": 12.0,
+        "run_cloak": 40.0,
+    },
+    "balanced_hero": {
+        "walk_lean": 3.0, "walk_bob_dn": -0.018, "walk_bob_up": 0.018,
+        "walk_twist": 5.0, "walk_hip_fwd": -18.0, "walk_hip_back": 18.0,
+        "walk_knee_pass": 38.0, "walk_arm_swing": 14.0, "walk_elbow_base": -8.0, "walk_elbow_swing": 8.0,
+        "walk_cloak": 8.0,
+        "run_lean": 14.0, "run_drop": -0.024, "run_bob_dn": -0.056, "run_bob_up": 0.016,
+        "run_twist": 11.0, "run_hip_fwd": -34.0, "run_hip_back": 30.0,
+        "run_knee_kick": 68.0, "run_arm_fwd": -38.0, "run_arm_back": 34.0,
+        "run_elbow_base": -48.0, "run_elbow_swing": 10.0,
+        "run_cloak": 32.0,
+    },
+    "heavy_knight": {
+        "walk_lean": 2.5, "walk_bob_dn": -0.020, "walk_bob_up": 0.012,
+        "walk_twist": 4.0, "walk_hip_fwd": -14.0, "walk_hip_back": 14.0,
+        "walk_knee_pass": 28.0, "walk_arm_swing": 10.0, "walk_elbow_base": -12.0, "walk_elbow_swing": 5.0,
+        "walk_cloak": 6.0,
+        "run_lean": 11.0, "run_drop": -0.020, "run_bob_dn": -0.044, "run_bob_up": 0.010,
+        "run_twist": 8.0, "run_hip_fwd": -26.0, "run_hip_back": 24.0,
+        "run_knee_kick": 52.0, "run_arm_fwd": -28.0, "run_arm_back": 26.0,
+        "run_elbow_base": -44.0, "run_elbow_swing": 8.0,
+        "run_cloak": 22.0,
+    },
+    "robed_caster": {
+        "walk_lean": 2.0, "walk_bob_dn": -0.010, "walk_bob_up": 0.012,
+        "walk_twist": 3.5, "walk_hip_fwd": -12.0, "walk_hip_back": 12.0,
+        "walk_knee_pass": 24.0, "walk_arm_swing": 10.0, "walk_elbow_base": -14.0, "walk_elbow_swing": 6.0,
+        "walk_cloak": 9.0,
+        "run_lean": 10.0, "run_drop": -0.016, "run_bob_dn": -0.032, "run_bob_up": 0.014,
+        "run_twist": 7.5, "run_hip_fwd": -24.0, "run_hip_back": 22.0,
+        "run_knee_kick": 46.0, "run_arm_fwd": -26.0, "run_arm_back": 24.0,
+        "run_elbow_base": -40.0, "run_elbow_swing": 8.0,
+        "run_cloak": 26.0,
+    },
+}
+
+
+def author_humanoid_locomotion_clips(
+    rig_pivots: dict[str, bpy.types.Object | None],
+    preset: str = "agile_rogue",
+    fps: int = 30,
+) -> tuple[list[bpy.types.Object], dict[bpy.types.Object, Vector], dict[bpy.types.Object, tuple[float, float, float]]]:
+    """Author phase-locked 8-phase Richard Williams 'walk' (32f) and 'run' (24f) NLA clips.
+
+    Coordinate convention (Blender Z-up, actor facing -Y, limbs hanging down -Z):
+      - BodyRoot: +rx = forward lean, +rz = counter-clockwise torso yaw
+      - Hip / Shoulder: -rx = swing FORWARD (-Y), +rx = swing BACKWARD (+Y)
+      - Knee: +rx = natural backward bend
+      - Elbow: -rx = natural forward bend
+    """
+    p = LOCOMOTION_PRESETS.get(preset, LOCOMOTION_PRESETS["balanced_hero"])
+    scene = bpy.context.scene
+    scene.render.fps = fps
+
+    body = rig_pivots.get("body")
+    head = rig_pivots.get("head")
+    l_arm = rig_pivots.get("left_arm")
+    r_arm = rig_pivots.get("right_arm")
+    l_elb = rig_pivots.get("left_elbow")
+    r_elb = rig_pivots.get("right_elbow")
+    l_leg = rig_pivots.get("left_leg")
+    r_leg = rig_pivots.get("right_leg")
+    l_knee = rig_pivots.get("left_knee")
+    r_knee = rig_pivots.get("right_knee")
+    cloak = rig_pivots.get("cloak")
+
+    ordered = [o for o in (body, head, l_arm, r_arm, l_elb, r_elb, l_leg, r_leg, l_knee, r_knee, cloak) if o is not None]
+    base_loc: dict[bpy.types.Object, Vector] = {}
+    base_rot: dict[bpy.types.Object, tuple[float, float, float]] = {}
+    for obj in ordered:
+        obj.rotation_mode = "XYZ"
+        base_loc[obj] = obj.location.copy()
+        base_rot[obj] = (obj.rotation_euler.x, obj.rotation_euler.y, obj.rotation_euler.z)
+
+    def _put(d: dict, obj: bpy.types.Object | None, dloc: tuple[float, float, float], drot: tuple[float, float, float]) -> None:
+        if obj is not None:
+            d[obj] = (dloc, drot)
+
+    # ---- WALK: 32 frames (1.067s @ 30fps), exact 8-phase stride (0,4,8,12,16,20,24,28,32) ----
+    # (dz, roll_y, twist_z, l_hip, l_knee, r_hip, r_knee, l_sh, l_el, r_sh, r_el, cloak_x, cloak_z)
+    wl = p["walk_lean"]
+    wb_d, wb_u = p["walk_bob_dn"], p["walk_bob_up"]
+    wt = p["walk_twist"]
+    hf, hb = p["walk_hip_fwd"], p["walk_hip_back"]
+    kp = p["walk_knee_pass"]
+    asw = p["walk_arm_swing"]
+    eb, es = p["walk_elbow_base"], p["walk_elbow_swing"]
+    wc = p["walk_cloak"]
+
+    walk_phases = [
+        (0.00, 0.0,  wt,       hf,        6.0, hb,       14.0,  asw,       eb - 2.0, -asw,      eb - es,  wc,       -4.0),  # L Contact
+        (wb_d, 2.5,  wt*0.8,   hf*0.70,  16.0, hb*0.50,  26.0,  asw*0.80,  eb - es,  -asw*0.80, eb - 4.0, wc + 2.5, -5.0),  # L Down
+        (wb_u, 1.5,  0.0,      -2.0,     10.0,  4.0,     kp,    0.0,       eb - 4.0,  0.0,      eb - 4.0, wc + 1.0,  0.0),  # L Passing
+        (wb_u*0.7, -1.5, -wt*0.6, hb*0.60, 8.0, hf*0.85, 22.0, -asw*0.70,  eb - 2.0,  asw*0.70, eb - es,  wc + 3.0,  4.0),  # L Up/Push
+        (0.00, 0.0, -wt,       hb,       14.0, hf,        6.0, -asw,       eb - es,   asw,      eb - 2.0, wc,        4.0),  # R Contact
+        (wb_d, -2.5, -wt*0.8,  hb*0.50,  26.0, hf*0.70,  16.0, -asw*0.80,  eb - 4.0,  asw*0.80, eb - es,  wc + 2.5,  5.0),  # R Down
+        (wb_u, -1.5, 0.0,       4.0,     kp,   -2.0,     10.0,  0.0,       eb - 4.0,  0.0,      eb - 4.0, wc + 1.0,  0.0),  # R Passing
+        (wb_u*0.7, 1.5, wt*0.6, hf*0.85, 22.0, hb*0.60,   8.0,  asw*0.70,  eb - es,  -asw*0.70, eb - 2.0, wc + 3.0, -4.0),  # R Up/Push
+    ]
+    walk_kf: dict[int, dict] = {}
+    for idx in range(9):
+        fr = idx * 4
+        dz, ry, rz, lh, lk, rh, rk, ls, le, rs, re, cx, cz = walk_phases[idx % 8]
+        pose: dict = {}
+        _put(pose, body,   (0.0, 0.0, dz), (wl, ry, rz))
+        _put(pose, head,   (0.0, 0.0, 0.0), (-wl * 0.72, -ry * 0.5, -rz * 0.80))
+        _put(pose, l_leg,  (0.0, 0.0, 0.0), (lh, 0.0, 0.0))
+        _put(pose, r_leg,  (0.0, 0.0, 0.0), (rh, 0.0, 0.0))
+        _put(pose, l_knee, (0.0, 0.0, 0.0), (lk, 0.0, 0.0))
+        _put(pose, r_knee, (0.0, 0.0, 0.0), (rk, 0.0, 0.0))
+        _put(pose, l_arm,  (0.0, 0.0, 0.0), (ls, 0.0, 0.0))
+        _put(pose, r_arm,  (0.0, 0.0, 0.0), (rs, 0.0, 0.0))
+        _put(pose, l_elb,  (0.0, 0.0, 0.0), (le, 0.0, 0.0))
+        _put(pose, r_elb,  (0.0, 0.0, 0.0), (re, 0.0, 0.0))
+        _put(pose, cloak,  (0.0, 0.0, 0.0), (cx, 0.0, cz))
+        walk_kf[fr] = pose
+    push_clip_to_nla("walk", ordered, base_loc, base_rot, walk_kf)
+
+    # ---- RUN: 24 frames (0.80s @ 30fps), exact 8-phase athletic sprint (0,3,6,9,12,15,18,21,24) ----
+    rl = p["run_lean"]
+    rd = p["run_drop"]
+    rb_d, rb_u = p["run_bob_dn"], p["run_bob_up"]
+    rt = p["run_twist"]
+    rhf, rhb = p["run_hip_fwd"], p["run_hip_back"]
+    rkk = p["run_knee_kick"]
+    raf, rab = p["run_arm_fwd"], p["run_arm_back"]
+    reb, res = p["run_elbow_base"], p["run_elbow_swing"]
+    rc = p["run_cloak"]
+
+    run_phases = [
+        (rd,   2.0,  rt,       rhf*0.90, 18.0, rhb,       16.0, rab,       reb - 4.0, raf,       reb - res, rc,       -10.0),  # L Contact
+        (rb_d, 3.5,  rt*0.7,   rhf*0.42, 30.0, rhb*0.65,  48.0, rab*0.70,  reb - res, raf*0.70,  reb,       rc + 5.0, -12.0),  # L Absorb
+        (rd*0.5, 1.0, 0.0,     8.0,      14.0,  8.0,      rkk,   0.0,      reb - 6.0,  0.0,      reb - 6.0, rc + 3.0,   0.0),  # L Drive/Kick
+        (rb_u, -2.0, -rt*0.7,  rhb*0.82, 22.0, rhf*1.08,  44.0, raf*0.82,  reb - res, rab*0.82,  reb - 2.0, rc + 6.0,   9.0),  # L Flight/KneeUp
+        (rd,  -2.0, -rt,       rhb,      16.0, rhf*0.90,  18.0, raf,       reb - res, rab,       reb - 4.0, rc,        10.0),  # R Contact
+        (rb_d, -3.5, -rt*0.7,  rhb*0.65, 48.0, rhf*0.42,  30.0, raf*0.70,  reb,       rab*0.70,  reb - res, rc + 5.0,  12.0),  # R Absorb
+        (rd*0.5, -1.0, 0.0,    8.0,      rkk,   8.0,      14.0,  0.0,      reb - 6.0,  0.0,      reb - 6.0, rc + 3.0,   0.0),  # R Drive/Kick
+        (rb_u,  2.0,  rt*0.7,  rhf*1.08, 44.0, rhb*0.82,  22.0, rab*0.82,  reb - 2.0, raf*0.82,  reb - res, rc + 6.0,  -9.0),  # R Flight/KneeUp
+    ]
+    run_kf: dict[int, dict] = {}
+    for idx in range(9):
+        fr = idx * 3
+        dz, ry, rz, lh, lk, rh, rk, ls, le, rs, re, cx, cz = run_phases[idx % 8]
+        pose = {}
+        _put(pose, body,   (0.0, 0.0, dz), (rl, ry, rz))
+        _put(pose, head,   (0.0, 0.0, 0.0), (-rl * 0.78, -ry * 0.5, -rz * 0.85))
+        _put(pose, l_leg,  (0.0, 0.0, 0.0), (lh, 0.0, 0.0))
+        _put(pose, r_leg,  (0.0, 0.0, 0.0), (rh, 0.0, 0.0))
+        _put(pose, l_knee, (0.0, 0.0, 0.0), (lk, 0.0, 0.0))
+        _put(pose, r_knee, (0.0, 0.0, 0.0), (rk, 0.0, 0.0))
+        _put(pose, l_arm,  (0.0, 0.0, 0.0), (ls, 0.0, 0.0))
+        _put(pose, r_arm,  (0.0, 0.0, 0.0), (rs, 0.0, 0.0))
+        _put(pose, l_elb,  (0.0, 0.0, 0.0), (le, 0.0, 0.0))
+        _put(pose, r_elb,  (0.0, 0.0, 0.0), (re, 0.0, 0.0))
+        _put(pose, cloak,  (0.0, 0.0, 0.0), (cx, 0.0, cz))
+        run_kf[fr] = pose
+    push_clip_to_nla("run", ordered, base_loc, base_rot, run_kf)
+
+    return ordered, base_loc, base_rot

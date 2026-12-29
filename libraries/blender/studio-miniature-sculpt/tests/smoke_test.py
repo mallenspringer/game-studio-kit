@@ -17,6 +17,7 @@ from studio_miniature_sculpt import (
     add_braided_rope_and_hook,
     add_hollow_buckle,
     add_laced_dnd_boot,
+    author_humanoid_locomotion_clips,
     bake_miniature_paint_job,
     build_collision_proxy,
     build_hem_uv_cloth_sheet,
@@ -81,6 +82,24 @@ def main() -> int:
         bake_miniature_paint_job([root], ray_count=16, max_ao_dist=0.25)
         for obj in (torso, head, cape, belt):
             assert obj.data.color_attributes.get("Color") is not None, f"Missing Color on {obj.name}"
+
+        # 6. Parametric 8-phase humanoid locomotion clips (walk + run)
+        l_leg = bpy.data.objects.new("LeftLeg", None)
+        r_leg = bpy.data.objects.new("RightLeg", None)
+        l_knee = bpy.data.objects.new("LeftKnee", None)
+        r_knee = bpy.data.objects.new("RightKnee", None)
+        l_arm = bpy.data.objects.new("LeftArm", None)
+        r_arm = bpy.data.objects.new("RightArm", None)
+        l_elb = bpy.data.objects.new("LeftElbow", None)
+        r_elb = bpy.data.objects.new("RightElbow", None)
+        for o in (l_leg, r_leg, l_knee, r_knee, l_arm, r_arm, l_elb, r_elb):
+            bpy.context.scene.collection.objects.link(o)
+        author_humanoid_locomotion_clips({
+            "body": root, "left_leg": l_leg, "right_leg": r_leg, "left_knee": l_knee, "right_knee": r_knee,
+            "left_arm": l_arm, "right_arm": r_arm, "left_elbow": l_elb, "right_elbow": r_elb,
+        }, preset="agile_rogue")
+        track_names = {tr.name for tr in root.animation_data.nla_tracks}
+        assert "walk" in track_names and "run" in track_names, f"Missing walk/run tracks: {track_names}"
 
         print("STUDIO_MINIATURE_SCULPT_SMOKE_TEST_PASSED")
     return 0
