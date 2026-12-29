@@ -1,0 +1,14 @@
+search-path = [
+    "libraries/blender/studio-miniature-sculpt/src",
+]
+
+ignore-missing-imports = [
+    "bpy",
+    "bpy.*",
+    "bmesh",
+    "bmesh.*",
+    "mathutils",
+    "mathutils.*",
+    "numpy",
+    "numpy.*",
+]
