@@ -14,12 +14,19 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(SRC_DIR))
 
 from studio_miniature_sculpt import (
+    add_braided_rope_and_hook,
+    add_hollow_buckle,
+    add_laced_dnd_boot,
     bake_miniature_paint_job,
     build_collision_proxy,
     build_hem_uv_cloth_sheet,
     build_heroic_miniature_head,
+    build_sculpted_dnd_head,
+    build_sculpted_dnd_hood,
+    finish_hard_surface_part,
     make_flat_material,
     make_miniature_material,
+    make_resin_grey_material,
     shrinkwrap_gear_part,
     simulate_and_bake_cloth,
     voxel_sculpt_part,

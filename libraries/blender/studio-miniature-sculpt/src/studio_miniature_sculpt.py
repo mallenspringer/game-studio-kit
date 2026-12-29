@@ -563,6 +563,34 @@ def make_miniature_material(
     return mat
 
 
+def make_resin_grey_material(
+    name: str = "mini_resin_grey",
+    base_hex: str = "#808690",
+    roughness: float = 0.44,
+    specular_ior: float = 0.50,
+) -> bpy.types.Material:
+    """Pure unpainted tabletop D&D grey-resin material with COLOR_0 crevice/edge shading."""
+    existing = bpy.data.materials.get(name)
+    if existing is not None:
+        return existing
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    bsdf = nodes.get("Principled BSDF") or nodes.new("ShaderNodeBsdfPrincipled")
+
+    rgb_node = nodes.new("ShaderNodeRGB")
+    rgb_node.outputs["Color"].default_value = rgba(base_hex, 1.0)
+    _wire_vertex_color_multiply(nodes, links, rgb_node.outputs["Color"], bsdf.inputs["Base Color"])
+
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["Metallic"].default_value = 0.0
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = specular_ior
+    return mat
+
+
 def make_flat_material(
     name: str,
     hex_color: str,
@@ -592,6 +620,34 @@ def make_flat_material(
             bsdf.inputs["Emission Color"].default_value = rgba(emission_hex, 1.0)
         if "Emission Strength" in bsdf.inputs:
             bsdf.inputs["Emission Strength"].default_value = emission_strength
+    return mat
+
+
+def make_resin_grey_material(
+    name: str = "mini_resin_grey",
+    base_hex: str = "#808690",
+    roughness: float = 0.44,
+    specular_ior: float = 0.50,
+) -> bpy.types.Material:
+    """Pure unpainted tabletop D&D grey-resin material with COLOR_0 crevice/edge shading."""
+    existing = bpy.data.materials.get(name)
+    if existing is not None:
+        return existing
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    bsdf = nodes.get("Principled BSDF") or nodes.new("ShaderNodeBsdfPrincipled")
+
+    rgb_node = nodes.new("ShaderNodeRGB")
+    rgb_node.outputs["Color"].default_value = rgba(base_hex, 1.0)
+    _wire_vertex_color_multiply(nodes, links, rgb_node.outputs["Color"], bsdf.inputs["Base Color"])
+
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["Metallic"].default_value = 0.0
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = specular_ior
     return mat
 
 
@@ -1115,6 +1171,7 @@ def bake_miniature_paint_job(
     root_objs: Sequence[bpy.types.Object],
     ray_count: int = 32,
     max_ao_dist: float = 0.26,
+    monochrome_wash: bool = False,
 ) -> None:
     """Bake true whole-character BVHTree raycast oil-wash AO + convex edge highlights to COLOR_0."""
     bpy.context.view_layer.update()
@@ -1211,15 +1268,18 @@ def bake_miniature_paint_job(
             val = zen_val * (0.60 + 0.40 * ao) * (1.0 - crease * wash_str * 0.70)
             val += ridge * edge_hl
 
-            shadow_amt = max(0.0, min(1.0, 1.0 - ao * 0.74 - zen * 0.26))
-            r = val * (1.02 + 0.05 * ridge - 0.09 * shadow_amt)
-            g = val * (1.00 + 0.02 * ridge - 0.06 * shadow_amt)
-            b = val * (0.98 - 0.02 * ridge + 0.10 * shadow_amt)
+            if monochrome_wash:
+                r = g = b = val
+            else:
+                shadow_amt = max(0.0, min(1.0, 1.0 - ao * 0.74 - zen * 0.26))
+                r = val * (1.02 + 0.05 * ridge - 0.09 * shadow_amt)
+                g = val * (1.00 + 0.02 * ridge - 0.06 * shadow_amt)
+                b = val * (0.98 - 0.02 * ridge + 0.10 * shadow_amt)
 
             vert_col[v.index] = (
                 max(0.28, min(1.0, r)),
-                max(0.26, min(1.0, g)),
-                max(0.32, min(1.0, b)),
+                max(0.28 if monochrome_wash else 0.26, min(1.0, g)),
+                max(0.30 if monochrome_wash else 0.32, min(1.0, b)),
                 1.0,
             )
 
@@ -1229,6 +1289,331 @@ def bake_miniature_paint_job(
         loop_vi = np.empty(n_loops, dtype=np.int32)
         mesh.loops.foreach_get("vertex_index", loop_vi)
         _set_corner_color_layer(mesh, "Color", vert_col[loop_vi])
+
+
+# ---------------------------------------------------------------------------
+# D&D Unpainted Grey-Resin Sculpting Primitives (Sharp Contours & Micro-Detail)
+# ---------------------------------------------------------------------------
+
+def _add_tube_segment(bm: bmesh.types.BMesh, p0: Sequence[float], p1: Sequence[float], r: float, segs: int = 8) -> None:
+    v0 = Vector(p0)
+    v1 = Vector(p1)
+    d = v1 - v0
+    length = max(1e-5, d.length)
+    z_axis = d / length
+    ref = Vector((1.0, 0.0, 0.0)) if abs(z_axis.x) < 0.85 else Vector((0.0, 1.0, 0.0))
+    x_axis = ref.cross(z_axis).normalized()
+    y_axis = z_axis.cross(x_axis).normalized()
+    xf = Matrix.Translation((v0 + v1) * 0.5)
+    m = Matrix.Identity(4)
+    m[0][0], m[1][0], m[2][0] = x_axis.x, x_axis.y, x_axis.z
+    m[0][1], m[1][1], m[2][1] = y_axis.x, y_axis.y, y_axis.z
+    m[0][2], m[1][2], m[2][2] = z_axis.x, z_axis.y, z_axis.z
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segs, radius1=r, radius2=r, depth=length, matrix=xf @ m)
+
+
+def add_hollow_buckle(
+    bm: bmesh.types.BMesh,
+    center: Sequence[float],
+    width: float = 0.072,
+    height: float = 0.056,
+    depth: float = 0.016,
+    bar_w: float = 0.010,
+    rot_deg: Sequence[float] = (0.0, 0.0, 0.0),
+) -> None:
+    """Build a real 4-bar open rectangular tabletop buckle with center crossbar & angled prong."""
+    rx, ry, rz = [math.radians(a) for a in rot_deg]
+    xf = Matrix.Translation(Vector(center)) @ Matrix.Rotation(rz, 4, "Z") @ Matrix.Rotation(ry, 4, "Y") @ Matrix.Rotation(rx, 4, "X")
+
+    def _bar(off, sz):
+        m = xf @ Matrix.Translation(Vector(off)) @ Matrix.Diagonal((sz[0], sz[1], sz[2], 1.0))
+        ret = bmesh.ops.create_cube(bm, size=1.0, matrix=m)
+        edges = list({e for v in ret["verts"] for e in v.link_edges})
+        bmesh.ops.bevel(bm, geom=edges, offset=min(bar_w * 0.22, 0.002), segments=1, affect="EDGES", clamp_overlap=True)
+
+    _bar((0.0, 0.0, height * 0.5 - bar_w * 0.5), (width, depth, bar_w))
+    _bar((0.0, 0.0, -height * 0.5 + bar_w * 0.5), (width, depth, bar_w))
+    _bar((-width * 0.5 + bar_w * 0.5, 0.0, 0.0), (bar_w, depth, height - bar_w))
+    _bar((width * 0.5 - bar_w * 0.5, 0.0, 0.0), (bar_w, depth, height - bar_w))
+    _bar((0.0, 0.0, 0.0), (bar_w * 0.72, depth * 0.85, height - bar_w))
+    _bar((width * 0.22, -depth * 0.32, 0.0), (width * 0.48, depth * 0.45, bar_w * 0.60))
+
+
+def build_sculpted_dnd_head(
+    name: str,
+    material: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    center: Sequence[float] = (0.0, -0.008, 0.165),
+    scale: float = 1.0,
+    voxel_size: float = 0.0062,
+    decimate_ratio: float = 0.46,
+) -> tuple[bpy.types.Object, list[bpy.types.Object]]:
+    """Sculpt a planar, expressive D&D miniature head with REAL 3D eyelids, furrowed brow & carved pupils."""
+    cx, cy, cz = center
+    s = scale
+    bm = bmesh.new()
+
+    def ell(off, rad, rot_x=0.0, rot_y=0.0, segs=14, rings=10):
+        rot = Matrix.Rotation(math.radians(rot_y), 4, "Y") @ Matrix.Rotation(math.radians(rot_x), 4, "X")
+        xf = Matrix.Translation((cx + off[0] * s, cy + off[1] * s, cz + off[2] * s)) @ rot @ Matrix.Diagonal((rad[0] * s, rad[1] * s, rad[2] * s, 1.0))
+        bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=rings, radius=1.0, matrix=xf)
+
+    ell((0.0, 0.016, 0.044), (0.118, 0.130, 0.128))
+    ell((0.0, -0.068, 0.062), (0.098, 0.060, 0.056), rot_x=-14)
+    for sx in (-1.0, 1.0):
+        ell((sx * 0.044, -0.114, 0.036), (0.042, 0.022, 0.017), rot_x=-8, rot_y=sx * -18)
+        ell((sx * 0.068, -0.078, -0.024), (0.048, 0.046, 0.038), rot_y=sx * 20)
+        ell((sx * 0.046, -0.044, -0.078), (0.042, 0.066, 0.040), rot_x=26, rot_y=sx * -22)
+        ell((sx * 0.118, 0.014, -0.008), (0.020, 0.028, 0.044), rot_y=sx * 16)
+    ell((0.0, -0.064, -0.074), (0.066, 0.064, 0.058), rot_x=16)
+    ell((0.0, -0.096, -0.116), (0.032, 0.034, 0.028), rot_x=12)
+    ell((0.0, -0.128, 0.002), (0.015, 0.028, 0.040), rot_x=-22)
+    ell((0.0, -0.150, -0.028), (0.018, 0.020, 0.016))
+    for sx in (-1.0, 1.0):
+        ell((sx * 0.017, -0.136, -0.032), (0.010, 0.012, 0.010))
+
+    head_obj = voxel_sculpt_part(
+        name=name, bm=bm, material=material, parent=parent,
+        voxel_size=voxel_size * s, smooth_iters=2, smooth_factor=0.35, decimate_ratio=decimate_ratio,
+        uv_scale=2.4, edge_hl=0.22, wash_str=0.42, zenith_hi=1.00, zenith_lo=0.58,
+    )
+
+    bm_eyes = bmesh.new()
+    for sx in (-1.0, 1.0):
+        ex, ey, ez = cx + sx * 0.044 * s, cy - 0.106 * s, cz + 0.006 * s
+        r_eye = 0.026 * s
+        ret = bmesh.ops.create_uvsphere(bm_eyes, u_segments=14, v_segments=10, radius=r_eye, matrix=Matrix.Translation((ex, ey, ez)))
+        for v in ret["verts"]:
+            dx = (v.co.x - ex) / r_eye
+            dz = (v.co.z - ez) / r_eye
+            if v.co.y < ey - r_eye * 0.35:
+                d_iris = math.sqrt(dx * dx + dz * dz)
+                if d_iris < 0.30:
+                    v.co.y += 0.0085 * s
+                elif d_iris < 0.56:
+                    v.co.y += 0.0038 * s
+
+        # Continuous smooth hooded upper eyelid (angled downward inward for intense rogue focus!)
+        lid_sections = []
+        for k in range(7):
+            t = (k / 6.0) - 0.5
+            ang = t * 1.65
+            lx = ex + math.sin(ang) * (r_eye * 1.15)
+            ly = ey - math.cos(ang) * (r_eye * 1.02)
+            lz = ez + math.cos(ang * 0.9) * (r_eye * 0.68) + (t * sx) * (0.011 * s)
+            rad = (0.0068 - abs(t) * 0.0032) * s
+            lid_sections.append(((lx, ly, lz), rad, rad, 0, 90))
+        add_anatomical_loft(bm_eyes, lid_sections, segs=8)
+
+        # Continuous smooth lower eyelid ridge
+        low_sections = []
+        for k in range(6):
+            t = (k / 5.0) - 0.5
+            ang = t * 1.55
+            lx = ex + math.sin(ang) * (r_eye * 1.10)
+            ly = ey - math.cos(ang) * (r_eye * 0.98)
+            lz = ez - math.cos(ang * 0.85) * (r_eye * 0.54) + (t * sx) * (0.004 * s)
+            rad = (0.0052 - abs(t) * 0.0022) * s
+            low_sections.append(((lx, ly, lz), rad, rad, 0, 90))
+        add_anatomical_loft(bm_eyes, low_sections, segs=8)
+
+        # Continuous sculpted furrowed eyebrow arch
+        brow_sections = [
+            ((ex - sx * 0.028 * s, ey - 0.026 * s, ez + 0.028 * s), 0.0078 * s, 0.0068 * s, 0, 90),
+            ((ex - sx * 0.004 * s, ey - 0.032 * s, ez + 0.042 * s), 0.0072 * s, 0.0062 * s, 0, 90),
+            ((ex + sx * 0.024 * s, ey - 0.024 * s, ez + 0.045 * s), 0.0060 * s, 0.0052 * s, 0, 90),
+            ((ex + sx * 0.044 * s, ey - 0.010 * s, ez + 0.034 * s), 0.0038 * s, 0.0035 * s, 0, 90),
+        ]
+        add_anatomical_loft(bm_eyes, brow_sections, segs=8)
+
+    eye_obj = finish_hard_surface_part(
+        f"{name}_Eyes", bm_eyes, material, parent=parent,
+        subsurf_levels=1, edge_hl=0.28, wash_str=0.46, zenith_hi=1.00, zenith_lo=0.52,
+    )
+    return head_obj, [eye_obj]
+
+
+def build_sculpted_dnd_hood(
+    name: str,
+    material: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    center: Sequence[float] = (0.0, -0.008, 0.165),
+    scale: float = 1.0,
+) -> bpy.types.Object:
+    """Closed continuous medieval rogue hood with peaked brow overhang, deep radial folds & drooping tail."""
+    cx, cy, cz = center
+    s = scale
+    bm = bmesh.new()
+
+    n_rings = 14
+    n_segs = 28
+    rings = []
+    for ri in range(n_rings):
+        t = ri / (n_rings - 1)
+        rc_y = cy + (-0.118 + t * 0.485) * s
+        rc_z = cz + (0.012 + math.sin(t * math.pi * 0.85) * 0.055 - (t ** 2.2) * 0.125) * s
+        rx = (0.148 + math.sin(t * math.pi) * 0.056) * ((1.0 - t * 0.90) ** 0.75) * s
+        rz = (0.158 + math.sin(t * math.pi) * 0.052) * ((1.0 - t * 0.90) ** 0.78) * s
+        rx = max(0.010 * s, rx)
+        rz = max(0.012 * s, rz)
+
+        rv = []
+        for si in range(n_segs):
+            ang = (si / n_segs) * math.tau
+            fold_env = math.sin(t * math.pi) ** 0.75
+            ridge = math.sin(ang * 7.0 + t * 3.8) * 0.014 * fold_env * s
+            crease = -abs(math.sin(ang * 3.5 - t * 2.2)) * 0.010 * fold_env * s
+            rr = ridge + crease
+
+            px = cx + math.sin(ang) * (rx + rr)
+            pz = rc_z + math.cos(ang) * (rz + rr)
+            py = rc_y
+            if t < 0.35:
+                top_w = max(0.0, math.cos(ang)) ** 2.2
+                py -= top_w * (0.052 * (1.0 - t / 0.35)) * s
+                pz += top_w * (0.022 * (1.0 - t / 0.35)) * s
+            if t < 0.25 and math.cos(ang) < -0.3:
+                bot_w = abs(math.cos(ang))
+                py += bot_w * 0.058 * (1.0 - t / 0.25) * s
+            rv.append(bm.verts.new((px, py, pz)))
+        rings.append(rv)
+
+    for ri in range(n_rings - 1):
+        ra, rb = rings[ri], rings[ri + 1]
+        for si in range(n_segs):
+            sn = (si + 1) % n_segs
+            bm.faces.new((ra[si], ra[sn], rb[sn], rb[si]))
+    bm.faces.new(rings[-1])
+
+    return finish_hard_surface_part(
+        name=name, bm=bm, material=material, parent=parent,
+        solidify_thickness=0.018 * s, subsurf_levels=1, uv_scale=2.4,
+        edge_hl=0.26, wash_str=0.46, zenith_hi=1.00, zenith_lo=0.52,
+    )
+
+
+def add_laced_dnd_boot(
+    bm_leather: bmesh.types.BMesh,
+    bm_detail: bmesh.types.BMesh,
+    fy: float,
+    ankle_top_z: float,
+    floor_z: float,
+    scale: float = 1.0,
+) -> None:
+    """Detailed D&D adventurer boot with split cuff, tongue, eyelets, criss-cross 3D laces, bow & hollow buckle."""
+    s = scale
+    add_anatomical_loft(bm_leather, [
+        ((0.0, fy + 0.008 * s, ankle_top_z), 0.078 * s, 0.084 * s, -4, 0),
+        ((0.0, fy + 0.006 * s, ankle_top_z - 0.085 * s), 0.068 * s, 0.074 * s, -4, 0),
+        ((0.0, fy + 0.004 * s, floor_z + 0.145 * s), 0.058 * s, 0.066 * s, 0, 0),
+        ((0.0, fy + 0.002 * s, floor_z + 0.115 * s), 0.062 * s, 0.068 * s, 4, 0),
+        ((0.0, fy - 0.006 * s, floor_z + 0.068 * s), 0.060 * s, 0.074 * s, 10, 0),
+    ], segs=16)
+    add_anatomical_loft(bm_leather, [
+        ((0.0, fy + 0.044 * s, floor_z + 0.056 * s), 0.056 * s, 0.050 * s, 88, 0),
+        ((0.0, fy - 0.036 * s, floor_z + 0.054 * s), 0.062 * s, 0.050 * s, 88, 0),
+        ((0.0, fy - 0.118 * s, floor_z + 0.042 * s), 0.058 * s, 0.038 * s, 88, 0),
+        ((0.0, fy - 0.168 * s, floor_z + 0.030 * s), 0.038 * s, 0.022 * s, 88, 0),
+    ], segs=16)
+    add_anatomical_loft(bm_leather, [
+        ((0.0, fy + 0.010 * s, ankle_top_z + 0.036 * s), 0.092 * s, 0.098 * s, -4, 0),
+        ((0.0, fy + 0.008 * s, ankle_top_z - 0.028 * s), 0.090 * s, 0.096 * s, -4, 0),
+        ((0.0, fy + 0.006 * s, ankle_top_z - 0.056 * s), 0.078 * s, 0.084 * s, -4, 0),
+    ], segs=16)
+    add_anatomical_loft(bm_detail, [
+        ((0.0, fy + 0.044 * s, floor_z + 0.016 * s), 0.052 * s, 0.022 * s, 90, 0),
+        ((0.0, fy - 0.038 * s, floor_z + 0.013 * s), 0.058 * s, 0.015 * s, 90, 0),
+        ((0.0, fy - 0.166 * s, floor_z + 0.013 * s), 0.038 * s, 0.013 * s, 90, 0),
+    ], segs=14)
+    add_anatomical_loft(bm_detail, [
+        ((0.0, fy - 0.098 * s, floor_z + 0.044 * s), 0.061 * s, 0.041 * s, 88, 0),
+        ((0.0, fy - 0.106 * s, floor_z + 0.042 * s), 0.060 * s, 0.040 * s, 88, 0),
+    ], segs=14, cap_start=False, cap_end=False)
+
+    lace_z_bot = floor_z + 0.088 * s
+    lace_z_top = ankle_top_z - 0.066 * s
+    n_pairs = 5
+    eye_l = []
+    eye_r = []
+    for i in range(n_pairs):
+        t = i / (n_pairs - 1)
+        lz = lace_z_bot + t * (lace_z_top - lace_z_bot)
+        # Follow curved shin/instep contour snugly so laces sit flush against the leather!
+        ly = fy - (0.072 + t * 0.008) * s
+        gap = (0.021 + t * 0.007) * s
+        pl = (-gap, ly, lz)
+        pr = (gap, ly, lz)
+        eye_l.append(pl)
+        eye_r.append(pr)
+        bmesh.ops.create_uvsphere(bm_detail, u_segments=8, v_segments=6, radius=0.007 * s, matrix=Matrix.Translation(pl))
+        bmesh.ops.create_uvsphere(bm_detail, u_segments=8, v_segments=6, radius=0.007 * s, matrix=Matrix.Translation(pr))
+
+    # Continuous smooth raised leather lacing flaps (never split into beads by Subsurf!)
+    flap_l = [((p[0] - 0.008 * s, p[1] + 0.004 * s, p[2]), 0.009 * s, 0.007 * s, 0, 0) for p in eye_l]
+    flap_r = [((p[0] + 0.008 * s, p[1] + 0.004 * s, p[2]), 0.009 * s, 0.007 * s, 0, 0) for p in eye_r]
+    add_anatomical_loft(bm_leather, flap_l, segs=8)
+    add_anatomical_loft(bm_leather, flap_r, segs=8)
+
+    _add_tube_segment(bm_detail, eye_l[0], eye_r[0], 0.0048 * s, segs=6)
+    for k in range(n_pairs - 1):
+        _add_tube_segment(bm_detail, eye_l[k], (eye_r[k + 1][0], eye_r[k + 1][1] - 0.003 * s, eye_r[k + 1][2]), 0.0048 * s, segs=6)
+        _add_tube_segment(bm_detail, eye_r[k], (eye_l[k + 1][0], eye_l[k + 1][1] - 0.003 * s, eye_l[k + 1][2]), 0.0048 * s, segs=6)
+
+    knot = (0.0, eye_l[-1][1] - 0.009 * s, eye_l[-1][2] + 0.006 * s)
+    bmesh.ops.create_uvsphere(bm_detail, u_segments=8, v_segments=6, radius=0.009 * s, matrix=Matrix.Translation(knot))
+    for sx in (-1.0, 1.0):
+        _add_tube_segment(bm_detail, knot, (sx * 0.032 * s, knot[1] - 0.008 * s, knot[2] + 0.014 * s), 0.0045 * s, segs=6)
+        _add_tube_segment(bm_detail, (sx * 0.032 * s, knot[1] - 0.008 * s, knot[2] + 0.014 * s), (sx * 0.024 * s, knot[1] - 0.002 * s, knot[2] - 0.004 * s), 0.0045 * s, segs=6)
+        _add_tube_segment(bm_detail, knot, (sx * 0.018 * s, knot[1] - 0.006 * s, knot[2] - 0.044 * s), 0.0042 * s, segs=6)
+
+    sz = floor_z + 0.118 * s
+    add_anatomical_loft(bm_detail, [
+        ((0.0, fy + 0.002 * s, sz + 0.010 * s), 0.066 * s, 0.072 * s, 0, 0),
+        ((0.0, fy + 0.002 * s, sz - 0.010 * s), 0.066 * s, 0.072 * s, 0, 0),
+    ], segs=16, cap_start=False, cap_end=False)
+    add_hollow_buckle(bm_detail, (0.068 * s, fy - 0.006 * s, sz), width=0.034 * s, height=0.028 * s, depth=0.012 * s, bar_w=0.005 * s, rot_deg=(0, 0, 90))
+
+
+def add_braided_rope_and_hook(
+    bm_rope: bmesh.types.BMesh,
+    bm_hook: bmesh.types.BMesh,
+    center: Sequence[float],
+    scale: float = 1.0,
+) -> None:
+    """Multi-loop coiled grappling rope + compact 3-prong iron grappling hook with eyelet ring."""
+    cx, cy, cz = center
+    s = scale
+    for ri in range(4):
+        xf = Matrix.Translation((cx, cy + ri * 0.014 * s, cz)) @ Matrix.Rotation(math.radians(78), 4, "X") @ Matrix.Rotation(math.radians(16), 4, "Y")
+        segs_maj, segs_min = 20, 8
+        R, r = 0.056 * s, 0.0115 * s
+        rings = []
+        for i in range(segs_maj):
+            a = (i / segs_maj) * math.tau
+            ca, sa = math.cos(a), math.sin(a)
+            rv = []
+            for j in range(segs_min):
+                b = (j / segs_min) * math.tau + a * 3.0
+                cb, sb = math.cos(b), math.sin(b)
+                rr = r * (1.0 + 0.14 * math.sin(j * 3.0))
+                p = Vector(((R + rr * cb) * ca, (R + rr * cb) * sa, rr * sb))
+                rv.append(bm_rope.verts.new(xf @ p))
+            rings.append(rv)
+        for i in range(segs_maj):
+            in_ = (i + 1) % segs_maj
+            for j in range(segs_min):
+                jn = (j + 1) % segs_min
+                bm_rope.faces.new((rings[i][j], rings[in_][j], rings[in_][jn], rings[i][jn]))
+
+    hx, hy, hz = cx, cy + 0.020 * s, cz - 0.068 * s
+    _add_tube_segment(bm_hook, (hx, hy, hz + 0.018 * s), (hx, hy, hz - 0.068 * s), 0.0085 * s, segs=8)
+    for k in range(3):
+        ang = k * (math.tau / 3.0)
+        dx, dy = math.cos(ang), math.sin(ang)
+        p_mid = (hx + dx * 0.026 * s, hy + dy * 0.026 * s, hz - 0.062 * s)
+        p_tip = (hx + dx * 0.038 * s, hy + dy * 0.038 * s, hz - 0.032 * s)
+        _add_tube_segment(bm_hook, (hx, hy, hz - 0.068 * s), p_mid, 0.0065 * s, segs=6)
+        _add_tube_segment(bm_hook, p_mid, p_tip, 0.0042 * s, segs=6)
 
 
 # ---------------------------------------------------------------------------
@@ -1441,12 +1826,14 @@ def render_miniature_turntable(
         scene.view_settings.view_transform = "Filmic"
 
     head_target = Vector((0.0, -0.02, min_v.z + height * 0.81))
+    boots_target = Vector((0.0, -0.02, min_v.z + height * 0.16))
     full_target = Vector((0.0, 0.0, min_v.z + height * 0.49))
     shots = [
         (f"{prefix}_front34.png", full_target + Vector((span * 0.56, -span * 1.44, span * 0.22)), full_target),
-        (f"{prefix}_closeup.png", head_target + Vector((0.24, -0.82, 0.08)), head_target),
+        (f"{prefix}_closeup.png", head_target + Vector((0.20, -0.76, 0.06)), head_target),
         (f"{prefix}_back34.png", full_target + Vector((-span * 0.66, span * 1.40, span * 0.26)), full_target),
         (f"{prefix}_side.png", full_target + Vector((-span * 1.48, -span * 0.22, span * 0.18)), full_target),
+        (f"{prefix}_boots_closeup.png", boots_target + Vector((0.28, -0.74, 0.14)), boots_target),
     ]
 
     rendered: list[Path] = []
