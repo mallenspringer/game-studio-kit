@@ -24,4 +24,5 @@ TestResults/
 assets/character_kit/rd_spikes/out/
 assets/character_kit/blender_studio_human_base_meshes/*.zip
 libraries/blender/studio-character-rig/tests/out/
+libraries/blender/studio-character-sculpt/tests/out/
 *.blend1
