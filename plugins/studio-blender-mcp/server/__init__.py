@@ -1,0 +1,1 @@
+"""Studio Blender MCP package."""

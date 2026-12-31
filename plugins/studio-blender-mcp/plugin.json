@@ -1,0 +1,11 @@
+{
+  "name": "studio-blender-mcp",
+  "displayName": "Studio Blender MCP",
+  "description": "Persistent Blender 5.2 LTS visual-critique and geometric QA MCP server (headless worker + live GUI bridge) for tabletop-grade 3D character crafting.",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "Open the rogue base mesh in Studio Blender MCP and inspect its scene summary",
+    "Render a clay turntable and face close-up to critique our character sculpt",
+    "Run clipping and foot-contact QA on the walk animation before exporting to Godot"
+  ]
+}

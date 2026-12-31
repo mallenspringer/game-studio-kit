@@ -1,0 +1,957 @@
+"""Persistent Blender 5.2 LTS worker implementing visual-critique & geometric QA tools.
+
+Can run in two modes:
+  1. Headless CLI daemon:
+       blender.exe --background --python-exit-code 1 --python blender_worker.py -- --host 127.0.0.1 --port 0 --mode headless
+  2. Live GUI bridge (imported by studio_blender_bridge addon):
+       Requests arrive on a background TCP thread, execute safely on Blender's main thread via bpy.app.timers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import math
+import os
+import queue
+import socket
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+import bpy
+import numpy as np
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+_CHECKPOINTS: dict[str, str] = {}
+_TEMP_DIR = Path(tempfile.mkdtemp(prefix="studio_blender_mcp_"))
+
+
+def _safe_float(v: float) -> float:
+    if not math.isfinite(v):
+        return 0.0
+    return round(float(v), 5)
+
+
+def _world_aabb(objs: list[bpy.types.Object]) -> tuple[Vector, Vector, bool]:
+    mins = Vector((1e9, 1e9, 1e9))
+    maxs = Vector((-1e9, -1e9, -1e9))
+    found = False
+    deps = bpy.context.evaluated_depsgraph_get()
+    for obj in objs:
+        if obj.type not in ("MESH", "CURVE"):
+            continue
+        ev = obj.evaluated_get(deps)
+        if obj.type == "CURVE":
+            try:
+                mesh = ev.to_mesh()
+                mw = ev.matrix_world
+                for v in mesh.vertices:
+                    wc = mw @ v.co
+                    mins.x = min(mins.x, wc.x)
+                    mins.y = min(mins.y, wc.y)
+                    mins.z = min(mins.z, wc.z)
+                    maxs.x = max(maxs.x, wc.x)
+                    maxs.y = max(maxs.y, wc.y)
+                    maxs.z = max(maxs.z, wc.z)
+                    found = True
+                ev.to_mesh_clear()
+                continue
+            except Exception:
+                pass
+        mw = ev.matrix_world
+        for corner in ev.bound_box:
+            wc = mw @ Vector(corner)
+            mins.x = min(mins.x, wc.x)
+            mins.y = min(mins.y, wc.y)
+            mins.z = min(mins.z, wc.z)
+            maxs.x = max(maxs.x, wc.x)
+            maxs.y = max(maxs.y, wc.y)
+            maxs.z = max(maxs.z, wc.z)
+            found = True
+    if not found:
+        return Vector((0, 0, 0)), Vector((0, 0, 1)), False
+    return mins, maxs, True
+
+
+def _visible_renderable_objs() -> list[bpy.types.Object]:
+    return [
+        o for o in bpy.data.objects
+        if o.type in ("MESH", "CURVE") and not o.hide_render and not o.hide_viewport
+    ]
+
+
+def _get_primary_armature() -> bpy.types.Object | None:
+    for o in bpy.data.objects:
+        if o.type == "ARMATURE":
+            return o
+    return None
+
+
+def _get_bone_world_pos(arm_obj: bpy.types.Object, bone_name: str, use_tail: bool = False) -> Vector | None:
+    pb = arm_obj.pose.bones.get(bone_name)
+    if pb is None:
+        return None
+    local = pb.tail if use_tail else pb.head
+    return arm_obj.matrix_world @ local
+
+
+def _ensure_eevee(scene: bpy.types.Scene) -> None:
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+    try:
+        items = {i.identifier for i in scene.view_settings.bl_rna.properties["view_transform"].enum_items}
+        scene.view_settings.view_transform = "AgX" if "AgX" in items else "Standard"
+    except Exception:
+        pass
+
+
+def _make_clay_material() -> bpy.types.Material:
+    mat = bpy.data.materials.get("_StudioMcpClay") or bpy.data.materials.new("_StudioMcpClay")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    if bsdf is None:
+        mat.node_tree.nodes.clear()
+        out = mat.node_tree.nodes.new("ShaderNodeOutputMaterial")
+        bsdf = mat.node_tree.nodes.new("ShaderNodeBsdfPrincipled")
+        mat.node_tree.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    bsdf.inputs["Base Color"].default_value = (0.50, 0.51, 0.54, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.45
+    return mat
+
+
+@contextlib.contextmanager
+def _temp_studio_rig(center: Vector, radius: float, clay: bool):
+    """Temporarily install raking 3-point lights, camera, and optional clay material; restore cleanly."""
+    scene = bpy.context.scene
+    prev_cam = scene.camera
+    prev_engine = scene.render.engine
+    prev_res = (scene.render.resolution_x, scene.render.resolution_y)
+    prev_samples = getattr(scene.eevee, "taa_render_samples", 16)
+    prev_world = scene.world
+    prev_hide_lights: list[tuple[bpy.types.Object, bool]] = []
+    temp_objs: list[bpy.types.Object] = []
+    temp_mats: list[bpy.types.Material] = []
+    saved_mats: list[tuple[bpy.types.Object, list[bpy.types.Material | None]]] = []
+
+    _ensure_eevee(scene)
+    for o in bpy.data.objects:
+        if o.type == "LIGHT":
+            prev_hide_lights.append((o, o.hide_render))
+            o.hide_render = True
+
+    world = bpy.data.worlds.new("_StudioMcpWorld")
+    world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs["Color"].default_value = (0.085, 0.09, 0.105, 1.0)
+        bg.inputs["Strength"].default_value = 0.60
+    scene.world = world
+
+    specs = [
+        ("_McpKey", (radius * 2.2, -radius * 2.4, radius * 2.1), (1.0, 0.96, 0.90), max(8.0, radius * radius * 95.0), max(0.3, radius * 1.1)),
+        ("_McpFill", (-radius * 2.4, -radius * 1.6, radius * 1.1), (0.78, 0.86, 1.0), max(4.0, radius * radius * 30.0), max(0.4, radius * 1.6)),
+        ("_McpRim", (0.2 * radius, radius * 2.5, radius * 1.9), (0.86, 0.92, 1.0), max(6.0, radius * radius * 75.0), max(0.3, radius * 0.9)),
+    ]
+    for name, offset, color, energy, size in specs:
+        ld = bpy.data.lights.new(name=name, type="AREA")
+        ld.color = color
+        ld.energy = energy
+        ld.size = size
+        lo = bpy.data.objects.new(name=name, object_data=ld)
+        scene.collection.objects.link(lo)
+        lo.location = center + Vector(offset)
+        lo.rotation_euler = (center - lo.location).to_track_quat("-Z", "Y").to_euler()
+        temp_objs.append(lo)
+
+    cd = bpy.data.cameras.new("_McpCam")
+    cam = bpy.data.objects.new("_McpCam", cd)
+    scene.collection.objects.link(cam)
+    scene.camera = cam
+    temp_objs.append(cam)
+
+    if clay:
+        clay_mat = _make_clay_material()
+        temp_mats.append(clay_mat)
+        for o in _visible_renderable_objs():
+            if o.type == "MESH" and o.data is not None:
+                saved_mats.append((o, list(o.data.materials)))
+                o.data.materials.clear()
+                o.data.materials.append(clay_mat)
+
+    try:
+        yield cam
+    finally:
+        for o, orig in saved_mats:
+            try:
+                o.data.materials.clear()
+                for m in orig:
+                    o.data.materials.append(m)
+            except Exception:
+                pass
+        for o, was_hidden in prev_hide_lights:
+            try:
+                o.hide_render = was_hidden
+            except Exception:
+                pass
+        for o in temp_objs:
+            data = o.data
+            bpy.data.objects.remove(o, do_unlink=True)
+            if isinstance(data, bpy.types.Camera):
+                bpy.data.cameras.remove(data, do_unlink=True)
+            elif isinstance(data, bpy.types.Light):
+                bpy.data.lights.remove(data, do_unlink=True)
+        for m in temp_mats:
+            bpy.data.materials.remove(m, do_unlink=True)
+        scene.world = prev_world
+        bpy.data.worlds.remove(world, do_unlink=True)
+        scene.camera = prev_cam
+        scene.render.engine = prev_engine
+        scene.render.resolution_x, scene.render.resolution_y = prev_res
+        if hasattr(scene.eevee, "taa_render_samples"):
+            scene.eevee.taa_render_samples = prev_samples
+
+
+def _aim_cam(cam: bpy.types.Object, target: Vector, distance: float, azimuth_deg: float, elevation_deg: float, lens_mm: float = 55.0) -> None:
+    az = math.radians(azimuth_deg)
+    el = math.radians(elevation_deg)
+    offset = Vector((
+        math.sin(az) * math.cos(el),
+        -math.cos(az) * math.cos(el),
+        math.sin(el),
+    )) * distance
+    cam.location = target + offset
+    cam.data.lens = lens_mm
+    cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
+
+
+def _stitch_grid(rows: list[list[Path]], out_path: Path) -> None:
+    """Stitch a 2D list of equal-sized PNGs into one composite PNG using Blender numpy."""
+    row_arrays = []
+    for row in rows:
+        tiles = []
+        for p in row:
+            img = bpy.data.images.load(str(p), check_existing=False)
+            w, h = img.size[0], img.size[1]
+            arr = np.empty(w * h * 4, dtype=np.float32)
+            img.pixels.foreach_get(arr)
+            tiles.append(arr.reshape((h, w, 4)))
+            bpy.data.images.remove(img)
+        row_arrays.append(np.concatenate(tiles, axis=1))
+    # Blender image pixel buffer origin is bottom-left, so flip row order visually top-to-bottom.
+    canvas = np.concatenate(list(reversed(row_arrays)), axis=0)
+    ch, cw, _ = canvas.shape
+    out_img = bpy.data.images.new("_McpComposite", width=cw, height=ch, alpha=True)
+    out_img.pixels.foreach_set(canvas.ravel())
+    out_img.filepath_raw = str(out_path)
+    out_img.file_format = "PNG"
+    out_img.save()
+    bpy.data.images.remove(out_img)
+
+
+def _resolve_region_focus(region: str, target: str) -> tuple[Vector, float, float]:
+    """Return (focus_center, distance, lens_mm) for semantic regions or object/bone names."""
+    objs = _visible_renderable_objs()
+    mins, maxs, _ = _world_aabb(objs)
+    full_center = (mins + maxs) * 0.5
+    height = max(0.25, maxs.z - mins.z)
+    arm = _get_primary_armature()
+
+    if target:
+        obj = bpy.data.objects.get(target)
+        if obj is not None:
+            omin, omax, ok = _world_aabb([obj])
+            if ok:
+                oc = (omin + omax) * 0.5
+                rad = max(0.12, (omax - omin).length * 0.5)
+                return oc, rad * 2.4, 60.0
+        if arm is not None:
+            bp = _get_bone_world_pos(arm, target)
+            if bp is not None:
+                return bp, max(0.35, height * 0.32), 70.0
+
+    r = region.lower().strip()
+    if r in ("face", "head"):
+        bp = _get_bone_world_pos(arm, "Head") if arm else None
+        fc = bp if bp is not None else Vector((full_center.x, full_center.y - 0.02, maxs.z - height * 0.095))
+        return fc, max(0.45, height * 0.34), 85.0
+    if r == "hair":
+        bp = _get_bone_world_pos(arm, "Head") if arm else None
+        fc = (bp + Vector((0, 0, height * 0.03))) if bp is not None else Vector((full_center.x, full_center.y, maxs.z - height * 0.07))
+        return fc, max(0.50, height * 0.38), 78.0
+    if r == "hands":
+        bp = _get_bone_world_pos(arm, "Hand.L") if arm else None
+        fc = bp if bp is not None else Vector((full_center.x + height * 0.25, full_center.y, full_center.z + height * 0.08))
+        return fc, max(0.42, height * 0.32), 70.0
+    if r == "boots":
+        return Vector((full_center.x, full_center.y, mins.z + height * 0.10)), max(0.65, height * 0.55), 65.0
+    if r in ("cloak", "cape"):
+        return Vector((full_center.x, full_center.y + height * 0.06, mins.z + height * 0.52)), max(1.3, height * 1.15), 55.0
+    return full_center, height * 1.95, 58.0
+
+
+# ---------------------------------------------------------------------------
+# Tool Handlers
+# ---------------------------------------------------------------------------
+
+def handle_scene_open(args: dict[str, Any]) -> dict[str, Any]:
+    path = args.get("path", "")
+    reset_empty = bool(args.get("reset_empty", False))
+    engine = args.get("render_engine", "BLENDER_EEVEE")
+    if reset_empty or not path:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        scene = bpy.context.scene
+        scene.unit_settings.system = "METRIC"
+        scene.unit_settings.scale_length = 1.0
+        _ensure_eevee(scene)
+        scene.render.engine = engine
+        return {"status": "ok", "mode": "empty", "filepath": ""}
+    p = Path(path).resolve()
+    if not p.exists():
+        raise FileNotFoundError(f"Blend file not found: {p}")
+    bpy.ops.wm.open_mainfile(filepath=str(p))
+    bpy.context.scene.render.engine = engine
+    return {"status": "ok", "filepath": str(p), "object_count": len(bpy.data.objects)}
+
+
+def handle_scene_save(args: dict[str, Any]) -> dict[str, Any]:
+    path = args.get("path", "")
+    checkpoint = args.get("checkpoint_name", "")
+    saved_path = ""
+    if path:
+        p = Path(path).resolve()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.wm.save_as_mainfile(filepath=str(p))
+        saved_path = str(p)
+    cp_path = ""
+    if checkpoint:
+        safe = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in checkpoint)
+        cp = _TEMP_DIR / f"cp_{safe}.blend"
+        bpy.ops.wm.save_as_mainfile(filepath=str(cp), copy=True)
+        _CHECKPOINTS[checkpoint] = str(cp)
+        cp_path = str(cp)
+    elif not path:
+        if bpy.data.filepath:
+            bpy.ops.wm.save_mainfile()
+            saved_path = bpy.data.filepath
+    return {"status": "ok", "saved_path": saved_path, "checkpoint": checkpoint, "checkpoint_path": cp_path, "checkpoints": list(_CHECKPOINTS.keys())}
+
+
+def handle_undo_checkpoint(args: dict[str, Any]) -> dict[str, Any]:
+    name = args.get("checkpoint_name", "")
+    if not _CHECKPOINTS:
+        raise RuntimeError("No checkpoints saved in this session.")
+    if not name:
+        name = list(_CHECKPOINTS.keys())[-1]
+    if name not in _CHECKPOINTS:
+        raise KeyError(f"Unknown checkpoint '{name}'. Available: {list(_CHECKPOINTS.keys())}")
+    bpy.ops.wm.open_mainfile(filepath=_CHECKPOINTS[name])
+    return {"status": "ok", "restored_checkpoint": name, "object_count": len(bpy.data.objects)}
+
+
+def handle_scene_inspect(args: dict[str, Any]) -> dict[str, Any]:
+    inc_bones = bool(args.get("include_bones", True))
+    inc_actions = bool(args.get("include_actions", True))
+    inc_mats = bool(args.get("include_materials", True))
+    objs_out = []
+    for o in bpy.data.objects:
+        entry: dict[str, Any] = {
+            "name": o.name,
+            "type": o.type,
+            "parent": o.parent.name if o.parent else None,
+            "scale": [_safe_float(x) for x in o.scale],
+            "extras": {k: o[k] for k in o.keys() if not k.startswith("_") and isinstance(o[k], (int, float, str, bool))},
+        }
+        if o.type == "MESH" and o.data is not None:
+            mins, maxs, ok = _world_aabb([o])
+            tris = sum(max(1, len(p.vertices) - 2) for p in o.data.polygons)
+            entry.update({
+                "verts": len(o.data.vertices),
+                "faces": len(o.data.polygons),
+                "tris": tris,
+                "uv_layers": [u.name for u in o.data.uv_layers],
+                "vertex_groups": len(o.vertex_groups),
+                "modifiers": [m.type for m in o.modifiers],
+            })
+            if ok:
+                entry["aabb_min"] = [_safe_float(x) for x in mins]
+                entry["aabb_max"] = [_safe_float(x) for x in maxs]
+                entry["size"] = [_safe_float(maxs[i] - mins[i]) for i in range(3)]
+        elif o.type == "ARMATURE" and o.data is not None:
+            entry["bone_count"] = len(o.data.bones)
+            if inc_bones:
+                entry["bones"] = [b.name for b in o.data.bones]
+        objs_out.append(entry)
+
+    out: dict[str, Any] = {
+        "blender_version": bpy.app.version_string,
+        "filepath": bpy.data.filepath,
+        "render_engine": bpy.context.scene.render.engine,
+        "fps": bpy.context.scene.render.fps,
+        "frame_range": [bpy.context.scene.frame_start, bpy.context.scene.frame_end],
+        "objects": objs_out,
+        "checkpoints": list(_CHECKPOINTS.keys()),
+    }
+    if inc_actions:
+        out["actions"] = [
+            {"name": a.name, "frame_range": [_safe_float(a.frame_range[0]), _safe_float(a.frame_range[1])]}
+            for a in bpy.data.actions
+        ]
+    if inc_mats:
+        out["materials"] = [m.name for m in bpy.data.materials]
+    return out
+
+
+def handle_run_blender_python(args: dict[str, Any]) -> dict[str, Any]:
+    code = args.get("code", "")
+    script_path = args.get("script_path", "")
+    extra_args = args.get("args", {})
+    if script_path:
+        code = Path(script_path).read_text(encoding="utf-8")
+    if not code:
+        raise ValueError("Provide 'code' or 'script_path'.")
+    buf_out = io.StringIO()
+    buf_err = io.StringIO()
+    ns: dict[str, Any] = {"bpy": bpy, "args": extra_args, "result": {}}
+    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+        exec(compile(code, script_path or "<mcp_exec>", "exec"), ns, ns)
+    bpy.context.view_layer.update()
+    res = ns.get("result", {})
+    try:
+        json.dumps(res)
+    except TypeError:
+        res = repr(res)
+    return {
+        "status": "ok",
+        "result": res,
+        "stdout": buf_out.getvalue()[-4000:],
+        "stderr": buf_err.getvalue()[-2000:],
+    }
+
+
+def handle_render_closeup(args: dict[str, Any]) -> dict[str, Any]:
+    region = args.get("region", "full")
+    target = args.get("target", "")
+    out_path = Path(args.get("output_path") or (_TEMP_DIR / f"closeup_{region}.png")).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    clay = bool(args.get("clay", True))
+    az = float(args.get("azimuth_deg", 24.0))
+    el = float(args.get("elevation_deg", 8.0))
+    res = int(args.get("resolution", 640))
+    zoom_pad = float(args.get("zoom_pad", 1.0))
+
+    focus, dist, lens = _resolve_region_focus(region, target)
+    scene = bpy.context.scene
+    with _temp_studio_rig(focus, radius=max(0.4, dist * 0.55), clay=clay) as cam:
+        scene.render.resolution_x = res
+        scene.render.resolution_y = res
+        if hasattr(scene.eevee, "taa_render_samples"):
+            scene.eevee.taa_render_samples = 20
+        _aim_cam(cam, focus, dist * zoom_pad, az, el, lens)
+        scene.render.filepath = str(out_path)
+        bpy.ops.render.render(write_still=True)
+    return {"status": "ok", "output_path": str(out_path), "region": region, "resolution": res}
+
+
+def handle_render_turntable(args: dict[str, Any]) -> dict[str, Any]:
+    angles_n = max(1, min(8, int(args.get("angles", 4))))
+    out_path = Path(args.get("output_path") or (_TEMP_DIR / "turntable.png")).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    clay = bool(args.get("clay", True))
+    el = float(args.get("elevation_deg", 8.0))
+    tile = max(256, min(1024, int(args.get("tile_size", 420))))
+    inc_face = bool(args.get("include_face_closeup", True))
+
+    focus, dist, lens = _resolve_region_focus("full", "")
+    scene = bpy.context.scene
+    tiles: list[Path] = []
+    with _temp_studio_rig(focus, radius=max(0.6, dist * 0.45), clay=clay) as cam:
+        scene.render.resolution_x = tile
+        scene.render.resolution_y = tile
+        if hasattr(scene.eevee, "taa_render_samples"):
+            scene.eevee.taa_render_samples = 16
+        for i in range(angles_n):
+            az = (i / angles_n) * 360.0
+            _aim_cam(cam, focus, dist, az, el, lens)
+            tp = _TEMP_DIR / f"_tt_{i}.png"
+            scene.render.filepath = str(tp)
+            bpy.ops.render.render(write_still=True)
+            tiles.append(tp)
+        if inc_face:
+            f_focus, f_dist, f_lens = _resolve_region_focus("face", "")
+            _aim_cam(cam, f_focus, f_dist, 22.0, 4.0, f_lens)
+            tp = _TEMP_DIR / "_tt_face.png"
+            scene.render.filepath = str(tp)
+            bpy.ops.render.render(write_still=True)
+            tiles.append(tp)
+    _stitch_grid([tiles], out_path)
+    for tp in tiles:
+        tp.unlink(missing_ok=True)
+    return {"status": "ok", "output_path": str(out_path), "tiles": len(tiles), "tile_size": tile}
+
+
+def handle_render_anim_contact_sheet(args: dict[str, Any]) -> dict[str, Any]:
+    action_name = args.get("action_name", "")
+    frames_n = max(2, min(12, int(args.get("frames", 8))))
+    out_path = Path(args.get("output_path") or (_TEMP_DIR / f"contact_{action_name or 'anim'}.png")).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    clay = bool(args.get("clay", True))
+    cam_angles = args.get("camera_angles") or ["side", "front_34"]
+    tile = max(200, min(640, int(args.get("tile_size", 320))))
+
+    scene = bpy.context.scene
+    arm = _get_primary_armature()
+    prev_frame = scene.frame_current
+    prev_action = arm.animation_data.action if (arm and arm.animation_data) else None
+    act = bpy.data.actions.get(action_name) if action_name else prev_action
+    if arm is not None and act is not None:
+        arm.animation_data_create()
+        arm.animation_data.action = act
+        f0, f1 = int(act.frame_range[0]), int(act.frame_range[1])
+    else:
+        f0, f1 = scene.frame_start, scene.frame_end
+    if f1 <= f0:
+        f1 = f0 + 1
+    sampled = [int(round(f0 + (f1 - f0) * (i / max(1, frames_n - 1)))) for i in range(frames_n)]
+
+    focus, dist, lens = _resolve_region_focus("full", "")
+    angle_map = {"front": (0.0, 6.0), "front_34": (38.0, 8.0), "side": (82.0, 6.0), "back_34": (142.0, 10.0), "back": (180.0, 8.0)}
+
+    rows: list[list[Path]] = []
+    temp_files: list[Path] = []
+    try:
+        with _temp_studio_rig(focus, radius=max(0.6, dist * 0.45), clay=clay) as cam:
+            scene.render.resolution_x = tile
+            scene.render.resolution_y = tile
+            if hasattr(scene.eevee, "taa_render_samples"):
+                scene.eevee.taa_render_samples = 12
+            for r_idx, ang_name in enumerate(cam_angles):
+                az, el = angle_map.get(ang_name, (45.0, 8.0))
+                _aim_cam(cam, focus, dist, az, el, lens)
+                row_paths: list[Path] = []
+                for c_idx, f in enumerate(sampled):
+                    scene.frame_set(f)
+                    tp = _TEMP_DIR / f"_cs_{r_idx}_{c_idx}.png"
+                    scene.render.filepath = str(tp)
+                    bpy.ops.render.render(write_still=True)
+                    row_paths.append(tp)
+                    temp_files.append(tp)
+                rows.append(row_paths)
+        _stitch_grid(rows, out_path)
+    finally:
+        for tp in temp_files:
+            tp.unlink(missing_ok=True)
+        if arm is not None and arm.animation_data is not None:
+            arm.animation_data.action = prev_action
+        scene.frame_set(prev_frame)
+    return {"status": "ok", "output_path": str(out_path), "sampled_frames": sampled, "camera_angles": cam_angles}
+
+
+def handle_check_clipping(args: dict[str, Any]) -> dict[str, Any]:
+    action_name = args.get("action_name", "")
+    pairs = args.get("pairs") or []
+    frame_step = max(1, int(args.get("frame_step", 1)))
+    min_overlap = int(args.get("min_overlap_faces", 2))
+
+    scene = bpy.context.scene
+    arm = _get_primary_armature()
+    prev_frame = scene.frame_current
+    prev_action = arm.animation_data.action if (arm and arm.animation_data) else None
+    act = bpy.data.actions.get(action_name) if action_name else prev_action
+
+    if arm is not None and act is not None:
+        arm.animation_data_create()
+        arm.animation_data.action = act
+        f0, f1 = int(act.frame_range[0]), int(act.frame_range[1])
+    else:
+        f0, f1 = scene.frame_current, scene.frame_current
+
+    # Smart auto-pairing when none provided
+    if not pairs:
+        meshes = [o for o in bpy.data.objects if o.type == "MESH" and not o.hide_render]
+        cloth = [o.name for o in meshes if any(k in o.name.lower() for k in ("cape", "cloak", "coat", "robe", "skirt", "scarf"))]
+        bodies = [o.name for o in meshes if any(k in o.name.lower() for k in ("body", "hero", "torso", "leg"))]
+        for c in cloth:
+            for b in bodies:
+                if c != b:
+                    pairs.append([c, b])
+        if not pairs and len(meshes) >= 2:
+            pairs = [[meshes[0].name, meshes[1].name]]
+
+    pair_reports = []
+    all_passed = True
+    try:
+        for pair in pairs:
+            oa = bpy.data.objects.get(pair[0])
+            ob = bpy.data.objects.get(pair[1])
+            if oa is None or ob is None or oa.type != "MESH" or ob.type != "MESH":
+                continue
+            colliding_frames = []
+            worst_frame = -1
+            max_hits = 0
+            for f in range(f0, f1 + 1, frame_step):
+                scene.frame_set(f)
+                deps = bpy.context.evaluated_depsgraph_get()
+                ea = oa.evaluated_get(deps)
+                eb = ob.evaluated_get(deps)
+                ta = BVHTree.FromObject(ea, deps)
+                tb = BVHTree.FromObject(eb, deps)
+                hits = ta.overlap(tb)
+                n_hits = len(hits)
+                if n_hits >= min_overlap:
+                    colliding_frames.append(f)
+                    if n_hits > max_hits:
+                        max_hits = n_hits
+                        worst_frame = f
+            passed = len(colliding_frames) == 0
+            if not passed:
+                all_passed = False
+            pair_reports.append({
+                "a": oa.name,
+                "b": ob.name,
+                "passed": passed,
+                "colliding_frames": colliding_frames,
+                "worst_frame": worst_frame,
+                "max_overlap_pairs": max_hits,
+            })
+    finally:
+        if arm is not None and arm.animation_data is not None:
+            arm.animation_data.action = prev_action
+        scene.frame_set(prev_frame)
+
+    return {"passed": all_passed, "action": act.name if act else "", "pairs": pair_reports}
+
+
+def handle_inspect_foot_contact(args: dict[str, Any]) -> dict[str, Any]:
+    action_name = args.get("action_name", "")
+    l_foot = args.get("left_foot_bone", "Foot.L")
+    r_foot = args.get("right_foot_bone", "Foot.R")
+    ground_z = float(args.get("ground_z", 0.0))
+    stance_tol_m = float(args.get("stance_tol_m", 0.045))
+
+    arm = _get_primary_armature()
+    if arm is None:
+        raise RuntimeError("No Armature found in scene.")
+    scene = bpy.context.scene
+    prev_frame = scene.frame_current
+    prev_action = arm.animation_data.action if arm.animation_data else None
+    act = bpy.data.actions.get(action_name) if action_name else prev_action
+    if act is None:
+        raise RuntimeError(f"Action '{action_name}' not found.")
+
+    arm.animation_data_create()
+    arm.animation_data.action = act
+    f0, f1 = int(act.frame_range[0]), int(act.frame_range[1])
+
+    tracks: dict[str, list[Vector]] = {l_foot: [], r_foot: []}
+    try:
+        for f in range(f0, f1 + 1):
+            scene.frame_set(f)
+            for bn in (l_foot, r_foot):
+                pos = _get_bone_world_pos(arm, bn, use_tail=True)
+                if pos is not None:
+                    tracks[bn].append(pos.copy())
+    finally:
+        arm.animation_data.action = prev_action
+        scene.frame_set(prev_frame)
+
+    foot_stats = {}
+    max_pen_mm = 0.0
+    strides = []
+    for bn, pts in tracks.items():
+        if not pts:
+            continue
+        zs = [p.z for p in pts]
+        ys = [p.y for p in pts]
+        min_z = min(zs)
+        pen_mm = max(0.0, (ground_z - min_z) * 1000.0)
+        max_pen_mm = max(max_pen_mm, pen_mm)
+        span_y = max(ys) - min(ys)
+        strides.append(span_y * 2.0)  # full two-step cycle length estimate
+        stance_frames = [f0 + i for i, p in enumerate(pts) if (p.z - min_z) <= stance_tol_m]
+        foot_stats[bn] = {
+            "min_z_m": _safe_float(min_z),
+            "max_z_m": _safe_float(max(zs)),
+            "floor_penetration_mm": round(pen_mm, 2),
+            "single_foot_travel_y_m": _safe_float(span_y),
+            "stance_frame_count": len(stance_frames),
+        }
+
+    recommended_stride = round(sum(strides) / len(strides), 4) if strides else 0.0
+    existing_extra = arm.get(f"studio_stride_{act.name}")
+    return {
+        "action": act.name,
+        "frame_range": [f0, f1],
+        "max_floor_penetration_mm": round(max_pen_mm, 2),
+        "recommended_stride_extra": recommended_stride,
+        "existing_stride_extra": existing_extra,
+        "feet": foot_stats,
+        "passed": max_pen_mm <= 18.0,
+    }
+
+
+def handle_inspect_weights(args: dict[str, Any]) -> dict[str, Any]:
+    mesh_name = args.get("mesh_name", "")
+    max_inf = int(args.get("max_influences", 4))
+    targets = [bpy.data.objects[mesh_name]] if mesh_name and mesh_name in bpy.data.objects else [
+        o for o in bpy.data.objects if o.type == "MESH" and any(m.type == "ARMATURE" for m in o.modifiers)
+    ]
+    reports = []
+    all_passed = True
+    for o in targets:
+        unweighted = 0
+        over_limit = 0
+        max_b = 0
+        vg_counts: dict[str, int] = {}
+        vg_names = {vg.index: vg.name for vg in o.vertex_groups}
+        for v in o.data.vertices:
+            active = [g for g in v.groups if g.weight > 1e-4]
+            c = len(active)
+            if c == 0:
+                unweighted += 1
+            if c > max_inf:
+                over_limit += 1
+            if c > max_b:
+                max_b = c
+            for g in active:
+                nm = vg_names.get(g.group, str(g.group))
+                vg_counts[nm] = vg_counts.get(nm, 0) + 1
+        passed = unweighted == 0 and over_limit == 0
+        if not passed:
+            all_passed = False
+        top_bones = sorted(vg_counts.items(), key=lambda kv: kv[1], reverse=True)[:8]
+        reports.append({
+            "mesh": o.name,
+            "vertex_count": len(o.data.vertices),
+            "unweighted_verts": unweighted,
+            "verts_over_limit": over_limit,
+            "max_bones_per_vert": max_b,
+            "top_bones": top_bones,
+            "passed": passed,
+        })
+    return {"passed": all_passed, "max_influences": max_inf, "meshes": reports}
+
+
+def handle_export_godot_glb(args: dict[str, Any]) -> dict[str, Any]:
+    out_path = Path(args["output_path"]).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    obj_names = args.get("object_names") or []
+    req_unit = bool(args.get("require_unit_scale", True))
+    check_uv0 = bool(args.get("check_uv0", True))
+    extras = args.get("extras") or {}
+
+    if obj_names:
+        targets = [bpy.data.objects[n] for n in obj_names if n in bpy.data.objects]
+    else:
+        targets = [o for o in bpy.data.objects if o.type in ("MESH", "ARMATURE") and not o.hide_render]
+
+    warnings = []
+    arm = _get_primary_armature()
+    if req_unit:
+        for o in targets:
+            if o.type == "ARMATURE" and any(abs(s - 1.0) > 0.001 for s in o.scale):
+                raise RuntimeError(f"Non-unit scale on armature '{o.name}': {tuple(o.scale)}. Export aborted (breaks Godot 4.7 SpringBoneSimulator3D).")
+    if check_uv0:
+        for o in targets:
+            if o.type == "MESH" and (o.data is None or len(o.data.uv_layers) == 0):
+                warnings.append(f"Mesh '{o.name}' has no UV layer (TEXCOORD_0).")
+    if arm is not None and extras:
+        for k, v in extras.items():
+            arm[k] = v
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for o in targets:
+        o.select_set(True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out_path),
+        use_selection=True,
+        export_format="GLB",
+        export_yup=True,
+        export_skins=True,
+        export_extras=True,
+        export_animations=True,
+        export_apply=False,
+    )
+    return {
+        "status": "ok",
+        "output_path": str(out_path),
+        "bytes": out_path.stat().st_size,
+        "exported_objects": [o.name for o in targets],
+        "warnings": warnings,
+    }
+
+
+def handle_session_status(_args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "blender_version": bpy.app.version_string,
+        "filepath": bpy.data.filepath,
+        "objects": len(bpy.data.objects),
+        "meshes": sum(1 for o in bpy.data.objects if o.type == "MESH"),
+        "armatures": sum(1 for o in bpy.data.objects if o.type == "ARMATURE"),
+        "checkpoints": list(_CHECKPOINTS.keys()),
+    }
+
+
+DISPATCH = {
+    "session_status": handle_session_status,
+    "scene_open": handle_scene_open,
+    "scene_save": handle_scene_save,
+    "undo_checkpoint": handle_undo_checkpoint,
+    "scene_inspect": handle_scene_inspect,
+    "run_blender_python": handle_run_blender_python,
+    "render_closeup": handle_render_closeup,
+    "render_turntable": handle_render_turntable,
+    "render_anim_contact_sheet": handle_render_anim_contact_sheet,
+    "check_clipping": handle_check_clipping,
+    "inspect_foot_contact": handle_inspect_foot_contact,
+    "inspect_weights": handle_inspect_weights,
+    "export_godot_glb": handle_export_godot_glb,
+}
+
+
+def execute_command(cmd: str, args: dict[str, Any]) -> dict[str, Any]:
+    fn = DISPATCH.get(cmd)
+    if fn is None:
+        return {"ok": False, "error": f"Unknown command: {cmd}"}
+    try:
+        data = fn(args or {})
+        return {"ok": True, "data": data}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "traceback": traceback.format_exc()[-2500:]}
+
+
+def run_headless_server(host: str, port: int) -> None:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, port))
+    srv.listen(4)
+    bound_port = srv.getsockname()[1]
+    print(f"STUDIO_BLENDER_WORKER_READY port={bound_port}", flush=True)
+
+    running = True
+    while running:
+        conn, _addr = srv.accept()
+        with conn:
+            buf = b""
+            while running:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    req = json.loads(line.decode("utf-8"))
+                    cmd = req.get("cmd", "")
+                    if cmd == "__shutdown__":
+                        conn.sendall((json.dumps({"ok": True, "data": {"shutdown": True}}) + "\n").encode("utf-8"))
+                        running = False
+                        break
+                    resp = execute_command(cmd, req.get("args") or {})
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+    srv.close()
+
+
+# Live GUI bridge helper used by studio_blender_bridge addon
+_LIVE_QUEUE: queue.Queue[tuple[str, dict[str, Any], queue.Queue[dict[str, Any]]]] = queue.Queue()
+_LIVE_SERVER: dict[str, Any] = {"running": False, "sock": None, "thread": None, "port": 9876}
+
+
+def _live_timer_pump() -> float | None:
+    if not _LIVE_SERVER["running"]:
+        return None
+    while True:
+        try:
+            cmd, args, reply_q = _LIVE_QUEUE.get_nowait()
+        except queue.Empty:
+            break
+        reply_q.put(execute_command(cmd, args))
+    return 0.05
+
+
+def start_live_bridge(host: str = "127.0.0.1", port: int = 9876) -> int:
+    if _LIVE_SERVER["running"]:
+        return int(_LIVE_SERVER["port"])
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, port))
+    srv.listen(4)
+    srv.settimeout(0.5)
+    bound_port = srv.getsockname()[1]
+    _LIVE_SERVER.update({"running": True, "sock": srv, "port": bound_port})
+
+    def _accept_loop() -> None:
+        while _LIVE_SERVER["running"]:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                buf = b""
+                while _LIVE_SERVER["running"]:
+                    try:
+                        chunk = conn.recv(65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if not line.strip():
+                            continue
+                        req = json.loads(line.decode("utf-8"))
+                        cmd = req.get("cmd", "")
+                        if cmd == "__shutdown__":
+                            conn.sendall((json.dumps({"ok": True, "data": {"disconnected": True}}) + "\n").encode("utf-8"))
+                            break
+                        rq: queue.Queue[dict[str, Any]] = queue.Queue()
+                        _LIVE_QUEUE.put((cmd, req.get("args") or {}, rq))
+                        resp = rq.get(timeout=120.0)
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+    t = threading.Thread(target=_accept_loop, daemon=True)
+    t.start()
+    _LIVE_SERVER["thread"] = t
+    bpy.app.timers.register(_live_timer_pump, persistent=True)
+    return bound_port
+
+
+def stop_live_bridge() -> None:
+    _LIVE_SERVER["running"] = False
+    sock = _LIVE_SERVER.get("sock")
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    _LIVE_SERVER["sock"] = None
+
+
+def _parse_cli() -> argparse.Namespace:
+    argv = sys.argv
+    if "--" in argv:
+        argv = argv[argv.index("--") + 1 :]
+    else:
+        argv = []
+    p = argparse.ArgumentParser()
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=0)
+    p.add_argument("--mode", default="headless")
+    return p.parse_args(argv)
+
+
+if __name__ == "__main__":
+    ns = _parse_cli()
+    run_headless_server(ns.host, ns.port)

@@ -1,5 +1,7 @@
 search-path = [
     "libraries/blender/studio-miniature-sculpt/src",
+    "plugins/studio-blender-mcp/server",
+    "plugins/studio-blender-mcp/blender_addon",
 ]
 
 ignore-missing-imports = [
@@ -11,4 +13,6 @@ ignore-missing-imports = [
     "mathutils.*",
     "numpy",
     "numpy.*",
+    "bl_ext",
+    "bl_ext.*",
 ]

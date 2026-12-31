@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "studio-blender": {
+      "command": "python",
+      "args": [
+        "C:/Users/Michael/Documents/00 - apps/game-studio-kit/plugins/studio-blender-mcp/server/studio_blender_mcp.py"
+      ],
+      "env": {
+        "STUDIO_BLENDER_EXE": "J:\\Blender\\blender.exe"
+      }
+    }
+  }
+}

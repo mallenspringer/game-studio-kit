@@ -19,3 +19,8 @@ obj/
 .godot/
 *.user
 TestResults/
+
+# Character kit scratch & downloaded archives
+assets/character_kit/rd_spikes/out/
+assets/character_kit/blender_studio_human_base_meshes/*.zip
+*.blend1
