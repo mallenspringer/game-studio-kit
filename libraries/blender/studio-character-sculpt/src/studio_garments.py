@@ -104,10 +104,30 @@ def extract_conformal_shell(
     smooth_iters: int = 4,
     material: bpy.types.Material | None = None,
     arm_obj: bpy.types.Object | None = None,
+    bisect_planes: list[tuple[Vector, Vector, bool, bool]] | None = None,
 ) -> bpy.types.Object:
     bm = bmesh.new()
     bm.from_mesh(body_obj.data)
     mw = body_obj.matrix_world
+    inv_mw = mw.inverted()
+
+    # Optional clean planar cuts BEFORE selection/offset so hems & cuffs are razor-straight
+    if bisect_planes:
+        for p_co, p_no, clear_outer, clear_inner in bisect_planes:
+            geom_all = bm.verts[:] + bm.edges[:] + bm.faces[:]
+            if not geom_all:
+                break
+            local_co = inv_mw @ p_co
+            local_no = (inv_mw.to_3x3() @ p_no).normalized()
+            bmesh.ops.bisect_plane(
+                bm,
+                geom=geom_all,
+                dist=1e-4,
+                plane_co=local_co,
+                plane_no=local_no,
+                clear_outer=clear_outer,
+                clear_inner=clear_inner,
+            )
 
     to_del = []
     for f in bm.faces:
@@ -138,7 +158,7 @@ def extract_conformal_shell(
 
     if smooth_iters > 0:
         sm_mod = obj.modifiers.new("SmoothBorders", "SMOOTH")
-        sm_mod.factor = 0.55
+        sm_mod.factor = 0.50
         sm_mod.iterations = smooth_iters
         bpy.ops.object.select_all(action="DESELECT")
         obj.select_set(True)
@@ -161,18 +181,50 @@ def extract_conformal_shell(
     return obj
 
 
+def remove_covered_body_faces(body_obj: bpy.types.Object) -> int:
+    """Delete strictly interior body faces occluded under tunic/trousers/boots.
+
+    Keeps head, face, ears, neck, and hands/wrists completely intact.
+    """
+    bm = bmesh.new()
+    bm.from_mesh(body_obj.data)
+    mw = body_obj.matrix_world
+    to_del = []
+    for f in bm.faces:
+        p = mw @ f.calc_center_median()
+        in_boots = p.z <= 0.265 and abs(p.x) <= 0.19
+        in_trousers = 0.30 <= p.z <= 0.72 and abs(p.x) <= 0.19
+        in_tunic_core = 0.73 <= p.z <= 1.225 and abs(p.x) <= 0.205
+        if in_boots or in_trousers or in_tunic_core:
+            to_del.append(f)
+    removed = len(to_del)
+    if to_del:
+        bmesh.ops.delete(bm, geom=to_del, context="FACES")
+        bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+        bm.normal_update()
+        bm.to_mesh(body_obj.data)
+        body_obj.data.update()
+    bm.free()
+    return removed
+
+
 def build_tunic_jerkin(body_obj: bpy.types.Object, arm_obj: bpy.types.Object | None = None, name: str = "Armor_Tunic") -> bpy.types.Object:
     def pred(p: Vector) -> bool:
-        return 0.72 <= p.z <= 1.29 and abs(p.x) <= 0.24
+        # Full sleeves extending down past elbows + longer heroic rogue skirt hem (z=0.64)
+        return 0.635 <= p.z <= 1.298 and abs(p.x) <= 0.365
 
     def sculpt(p: Vector, n: Vector) -> Vector:
         pleat = 0.0
-        if p.z < 0.88:
-            t = (0.88 - p.z) / 0.16
-            pleat = math.sin(math.atan2(p.x, p.y) * 9.0) * 0.0065 * t + t * 0.012
-        seam = 0.003 * math.exp(-((abs(p.x) - 0.085) / 0.014) ** 2)
+        if p.z < 0.88 and abs(p.x) < 0.22:
+            t = (0.88 - p.z) / 0.24
+            pleat = math.sin(math.atan2(p.x, p.y) * 9.0) * 0.0065 * t + t * 0.015
+        seam = 0.0028 * math.exp(-((abs(p.x) - 0.085) / 0.014) ** 2)
         return p + n * (pleat + seam)
 
+    bisects = [
+        (Vector((0.0, 0.0, 0.64)), Vector((0.0, 0.0, 1.0)), False, True),
+        (Vector((0.0, 0.0, 1.295)), Vector((0.0, 0.0, 1.0)), True, False),
+    ]
     return extract_conformal_shell(
         body_obj,
         name,
@@ -183,18 +235,23 @@ def build_tunic_jerkin(body_obj: bpy.types.Object, arm_obj: bpy.types.Object | N
         smooth_iters=4,
         material=_make_mat("StudioTunicMat", (0.28, 0.26, 0.24, 1.0), 0.54),
         arm_obj=arm_obj,
+        bisect_planes=bisects,
     )
 
 
 def build_trousers(body_obj: bpy.types.Object, arm_obj: bpy.types.Object | None = None) -> bpy.types.Object:
     def pred(p: Vector) -> bool:
-        return 0.26 <= p.z <= 0.84 and abs(p.x) <= 0.20
+        return 0.275 <= p.z <= 0.865 and abs(p.x) <= 0.21
 
     def sculpt(p: Vector, n: Vector) -> Vector:
         knee_dist = abs(p.z - 0.44)
-        ripple = math.sin((p.z - 0.44) * 95.0) * 0.0028 * math.exp(-((knee_dist / 0.09) ** 2))
+        ripple = math.sin((p.z - 0.44) * 95.0) * 0.0026 * math.exp(-((knee_dist / 0.09) ** 2))
         return p + n * ripple
 
+    bisects = [
+        (Vector((0.0, 0.0, 0.28)), Vector((0.0, 0.0, 1.0)), False, True),
+        (Vector((0.0, 0.0, 0.86)), Vector((0.0, 0.0, 1.0)), True, False),
+    ]
     return extract_conformal_shell(
         body_obj,
         "Legs_Trousers",
@@ -205,6 +262,7 @@ def build_trousers(body_obj: bpy.types.Object, arm_obj: bpy.types.Object | None 
         smooth_iters=3,
         material=_make_mat("StudioTrousersMat", (0.23, 0.24, 0.27, 1.0), 0.62),
         arm_obj=arm_obj,
+        bisect_planes=bisects,
     )
 
 
@@ -213,36 +271,40 @@ def build_laced_boots(
     arm_obj: bpy.types.Object | None = None,
     return_laces: bool = False,
 ):
-    """Sculpted tall leather boots with rounded toe-box + thick soles + separate crisp 3D laces."""
-    # Shaft + cuff conformed from calf/ankle (keep bare toes OUT of shell copy!)
+    """Sculpted tall leather boots with watertight ankle overlap, rounded toe-box, thick soles & flush 3D laces."""
+    # Shaft + cuff conformed from ankle/foot base (z=0.042 overlaps deeply into toe-box & heel) up to z=0.35
     def shaft_pred(p: Vector) -> bool:
-        return 0.065 <= p.z <= 0.34 and abs(p.x) <= 0.19
+        return 0.040 <= p.z <= 0.355 and abs(p.x) <= 0.20
 
     def shaft_sculpt(p: Vector, n: Vector) -> Vector:
         extra = 0.0
-        if p.z > 0.285:
-            extra += 0.011 * ((p.z - 0.285) / 0.055)
+        if p.z > 0.295:
+            extra += 0.011 * ((p.z - 0.295) / 0.055)
         return p + n * extra
 
+    bisects = [
+        (Vector((0.0, 0.0, 0.042)), Vector((0.0, 0.0, 1.0)), False, True),
+        (Vector((0.0, 0.0, 0.350)), Vector((0.0, 0.0, 1.0)), True, False),
+    ]
     boots_obj = extract_conformal_shell(
         body_obj,
         "Boots_Leather" if return_laces else "Boots",
         shaft_pred,
-        offset_m=0.0085,
-        thickness_m=0.0045,
+        offset_m=0.0095,
+        thickness_m=0.005,
         sculpt_fn=shaft_sculpt,
         smooth_iters=5,
         material=_make_mat("StudioBootsMat", (0.24, 0.20, 0.18, 1.0), 0.48),
         arm_obj=None,
+        bisect_planes=bisects,
     )
 
-    # Append clean rounded leather toe-box + thick heel & treaded sole per foot (NO bare toes!)
+    # Append watertight leather ankle collar, rounded toe-box, heel block & treaded sole per foot
     bm_b = bmesh.new()
     bm_b.from_mesh(boots_obj.data)
     bm_l = bmesh.new()
 
     for sx in (-1.0, 1.0):
-        # Measure actual ankle centroid X/Y from body vertices in [0.04..0.10]
         pts = [
             body_obj.matrix_world @ v.co
             for v in body_obj.data.vertices
@@ -251,29 +313,26 @@ def build_laced_boots(
         cx = sum(p.x for p in pts) / len(pts) if pts else sx * 0.090
         cy = sum(p.y for p in pts) / len(pts) if pts else 0.005
 
-        # Rounded leather vamp/toe-box seated tightly onto sole
-        toe_xf = Matrix.Translation((cx, cy - 0.064, 0.033)) @ Matrix.Diagonal((0.048, 0.106, 0.034, 1.0))
+        # Rounded leather vamp/toe-box seated higher to overlap seamlessly with ankle shaft
+        toe_xf = Matrix.Translation((cx, cy - 0.058, 0.042)) @ Matrix.Diagonal((0.052, 0.112, 0.044, 1.0))
         bmesh.ops.create_uvsphere(bm_b, u_segments=18, v_segments=12, radius=1.0, matrix=toe_xf)
 
-        # Tapered flat-bottomed leather sole welt + heel block
-        _add_beveled_box(bm_b, Vector((cx, cy - 0.056, 0.014)), (0.090, 0.214, 0.026), bevel=0.007)
-        _add_beveled_box(bm_b, Vector((cx, cy + 0.026, 0.020)), (0.086, 0.068, 0.036), bevel=0.005)
+        # Tapered flat-bottomed leather sole welt + tall heel block meeting shaft overlap
+        _add_beveled_box(bm_b, Vector((cx, cy - 0.054, 0.015)), (0.094, 0.218, 0.028), bevel=0.007)
+        _add_beveled_box(bm_b, Vector((cx, cy + 0.022, 0.036)), (0.092, 0.078, 0.068), bevel=0.008)
 
-        # Crisp 3D crisscross bootlaces projected flush onto actual shin leather surface (-Y)
-        z_levels = [0.095, 0.130, 0.165, 0.200, 0.235, 0.270]
-        lace_half_w = 0.016
-        body_inv = body_obj.matrix_world.inverted()
-        body_mw = body_obj.matrix_world
+        # Crisp 3D crisscross bootlaces projected flush onto straight vertical shin leather (-Y)
+        z_levels = [0.140, 0.172, 0.204, 0.236, 0.268, 0.300]
+        lace_half_w = 0.015
 
         def _shin_pt(lx: float, lz: float) -> Vector:
-            # Query boots_obj closely in front of the shin so laces snap flush onto leather
-            probe = Vector((lx, cy - 0.09, lz))
+            probe = Vector((lx, cy - 0.068, lz))
             hit, loc, nrm, _ = boots_obj.closest_point_on_mesh(boots_obj.matrix_world.inverted() @ probe)
             if hit:
                 wp = boots_obj.matrix_world @ loc
-                if abs(wp.z - lz) < 0.035:
+                if abs(wp.z - lz) < 0.030:
                     wn = (boots_obj.matrix_world.to_3x3() @ nrm).normalized()
-                    return wp + wn * 0.0025
+                    return wp + wn * 0.0018
             return Vector((lx, cy - 0.044, lz))
 
         for i in range(len(z_levels) - 1):
@@ -285,9 +344,18 @@ def build_laced_boots(
             _add_tube(bm_l, p_l0, p_r1, 0.0036, segs=6)
             _add_tube(bm_l, p_r0, p_l1, 0.0036, segs=6)
             for ep in (p_l0, p_r0):
-                bmesh.ops.create_uvsphere(bm_l, u_segments=8, v_segments=6, radius=0.0048, matrix=Matrix.Translation(ep))
-        # Ankle strap & buckle
-        _add_beveled_box(bm_l, Vector((cx + sx * 0.048, cy - 0.006, 0.105)), (0.012, 0.024, 0.024), bevel=0.003)
+                bmesh.ops.create_uvsphere(bm_l, u_segments=8, v_segments=6, radius=0.0046, matrix=Matrix.Translation(ep))
+
+        # Ankle buckle snapped flush against outer boot shaft via closest_point_on_mesh
+        b_probe = Vector((cx + sx * 0.09, cy - 0.008, 0.112))
+        b_hit, b_loc, b_nrm, _ = boots_obj.closest_point_on_mesh(boots_obj.matrix_world.inverted() @ b_probe)
+        if b_hit:
+            b_wp = boots_obj.matrix_world @ b_loc
+            b_wn = (boots_obj.matrix_world.to_3x3() @ b_nrm).normalized()
+            buckle_pos = b_wp + b_wn * 0.003
+        else:
+            buckle_pos = Vector((cx + sx * 0.046, cy - 0.008, 0.112))
+        _add_beveled_box(bm_l, buckle_pos, (0.010, 0.024, 0.022), bevel=0.003)
 
     # Flatten sole bottom strictly at Z >= 0.0
     for v in bm_b.verts:
@@ -337,19 +405,58 @@ def build_bracers_and_gloves(body_obj: bpy.types.Object, arm_obj: bpy.types.Obje
     )
 
 
+def _add_flat_strap_strip(
+    bm: bmesh.types.BMesh,
+    pts: list[Vector],
+    normals: list[Vector],
+    width: float = 0.036,
+    thickness: float = 0.007,
+) -> None:
+    """Extrude a clean flat leather strap ribbon along surface points & normals."""
+    if len(pts) < 2:
+        return
+    rings = []
+    n_pts = len(pts)
+    for i in range(n_pts):
+        p = pts[i]
+        n = normals[i].normalized()
+        if i == 0:
+            t = (pts[1] - pts[0]).normalized()
+        elif i == n_pts - 1:
+            t = (pts[-1] - pts[-2]).normalized()
+        else:
+            t = (pts[i + 1] - pts[i - 1]).normalized()
+        side = t.cross(n).normalized()
+        hw = width * 0.5
+        ht = thickness * 0.5
+        ring = [
+            bm.verts.new(p - side * hw - n * ht),
+            bm.verts.new(p + side * hw - n * ht),
+            bm.verts.new(p + side * hw + n * ht),
+            bm.verts.new(p - side * hw + n * ht),
+        ]
+        rings.append(ring)
+    for i in range(len(rings) - 1):
+        for j in range(4):
+            jn = (j + 1) % 4
+            bm.faces.new((rings[i][j], rings[i][jn], rings[i + 1][jn], rings[i + 1][j]))
+    bm.faces.new(rings[0][::-1])
+    bm.faces.new(rings[-1])
+
+
 def build_belt_and_pouches(
     body_obj: bpy.types.Object,
     arm_obj: bpy.types.Object | None = None,
     return_trim: bool = False,
 ):
-    """Waist belt, cross-chest baldric strap, dual hip pouches, coiled rope + separate buckles."""
+    """Waist belt, flat wide cross-chest & back baldric strap, dual hip pouches, coiled rope + buckles."""
     bm = bmesh.new()
     bm_trim = bmesh.new()
 
     belt_z = 0.855
     belt_h = 0.046
     segs = 36
-    rx, ry = 0.142, 0.108
+    rx, ry = 0.144, 0.110
 
     ring_bot = []
     ring_top = []
@@ -363,26 +470,41 @@ def build_belt_and_pouches(
         j = (i + 1) % segs
         bm.faces.new((ring_bot[i], ring_bot[j], ring_top[j], ring_top[i]))
 
-    # Cross-chest baldric strap projected snugly across torso surface
+    # Contoured flat wide leather baldric wrapping over chest AND back
     body_inv = body_obj.matrix_world.inverted()
     body_mw = body_obj.matrix_world
-    strap_pts = []
-    for k in range(10):
-        t = k / 9.0
-        px = -0.095 + t * 0.210
-        pz = 1.24 - t * (1.24 - belt_z)
-        probe = Vector((px, -0.26, pz))
-        hit, loc, nrm, _ = body_obj.closest_point_on_mesh(body_inv @ probe)
+
+    def _proj_torso(px: float, py_probe: float, pz: float, off: float = 0.017) -> tuple[Vector, Vector]:
+        hit, loc, nrm, _ = body_obj.closest_point_on_mesh(body_inv @ Vector((px, py_probe, pz)))
         if hit:
             wp = body_mw @ loc
             wn = (body_mw.to_3x3() @ nrm).normalized()
-            strap_pts.append(wp + wn * 0.0155)
-        else:
-            strap_pts.append(Vector((px, -0.105, pz)))
-    for k in range(len(strap_pts) - 1):
-        _add_tube(bm, strap_pts[k], strap_pts[k + 1], 0.015, segs=8)
-    clasp_pt = strap_pts[len(strap_pts) // 2]
-    _add_beveled_box(bm_trim, clasp_pt + Vector((0.0, -0.008, 0.0)), (0.042, 0.018, 0.040), bevel=0.004)
+            return wp + wn * off, wn
+        return Vector((px, -0.105 if py_probe < 0 else 0.105, pz)), Vector((0.0, -1.0 if py_probe < 0 else 1.0, 0.0))
+
+    front_pts, front_nrms = [], []
+    for k in range(12):
+        t = k / 11.0
+        px = -0.105 + t * 0.225
+        pz = 1.245 - t * (1.245 - belt_z)
+        wp, wn = _proj_torso(px, -0.28, pz, off=0.017)
+        front_pts.append(wp)
+        front_nrms.append(wn)
+    _add_flat_strap_strip(bm, front_pts, front_nrms, width=0.036, thickness=0.007)
+
+    back_pts, back_nrms = [], []
+    for k in range(12):
+        t = k / 11.0
+        px = -0.105 + t * 0.225
+        pz = 1.245 - t * (1.245 - belt_z)
+        wp, wn = _proj_torso(px, 0.28, pz, off=0.017)
+        back_pts.append(wp)
+        back_nrms.append(wn)
+    _add_flat_strap_strip(bm, back_pts, back_nrms, width=0.036, thickness=0.007)
+
+    clasp_pt = front_pts[len(front_pts) // 2]
+    clasp_nrm = front_nrms[len(front_nrms) // 2]
+    _add_beveled_box(bm_trim, clasp_pt + clasp_nrm * 0.006, (0.044, 0.012, 0.040), bevel=0.003)
 
     # Beveled front buckle
     _add_beveled_box(bm_trim, Vector((0.0, -ry - 0.014, belt_z)), (0.060, 0.022, 0.056), bevel=0.005)
@@ -444,61 +566,222 @@ def build_hood_cowl(
     pulled_up: bool = False,
     name: str = "Head_Hood",
 ) -> bpy.types.Object:
-    def pred(p: Vector) -> bool:
-        if pulled_up:
-            return p.z >= 1.21 and (p.y > -0.02 or p.z > 1.46 or abs(p.x) > 0.075)
-        return 1.21 <= p.z <= 1.335 and abs(p.x) <= 0.21
+    """Sculpted medieval Thief hood (pulled up over crown with arched canopy, peaked brow,
+    rolled rim, radial folds, drooping tail & shoulder mantle) or folded neck cowl."""
+    if not pulled_up:
+        def pred(p: Vector) -> bool:
+            return 1.21 <= p.z <= 1.335 and abs(p.x) <= 0.21
 
-    def sculpt(p: Vector, n: Vector) -> Vector:
-        ang = math.atan2(p.x, p.y)
-        fold = math.sin(ang * 7.0 + p.z * 24.0) * 0.0055
-        return p + n * fold
+        def sculpt(p: Vector, n: Vector) -> Vector:
+            ang = math.atan2(p.x, p.y)
+            fold = math.sin(ang * 7.0 + p.z * 24.0) * 0.0055
+            return p + n * fold
 
-    return extract_conformal_shell(
-        body_obj,
-        name,
-        pred,
-        offset_m=0.015,
-        thickness_m=0.006,
-        sculpt_fn=sculpt,
-        smooth_iters=5,
-        material=_make_mat("StudioHoodMat", (0.24, 0.27, 0.31, 1.0), 0.60),
-        arm_obj=arm_obj,
-    )
+        return extract_conformal_shell(
+            body_obj,
+            name,
+            pred,
+            offset_m=0.015,
+            thickness_m=0.006,
+            sculpt_fn=sculpt,
+            smooth_iters=5,
+            material=_make_mat("StudioHoodMat", (0.24, 0.27, 0.31, 1.0), 0.60),
+            arm_obj=arm_obj,
+        )
+
+    # Measure head center from armature or body vertices
+    head_c = Vector((0.0, 0.006, 1.405))
+    head_r = 0.095
+    if arm_obj is not None and "Head" in arm_obj.data.bones:
+        hb = arm_obj.data.bones["Head"]
+        head_c = arm_obj.matrix_world @ ((hb.head_local + hb.tail_local) * 0.5)
+        head_c.y += 0.006
+        head_r = max(0.088, (hb.tail_local - hb.head_local).length * 0.54)
+
+    bm = bmesh.new()
+    # Profile from front brow rim (v=0) arching back over crown to drooping pointed tail (v=1)
+    # u in [-1, 1] sweeps around the left-top-right arch from left jaw/shoulder to right jaw/shoulder
+    cols = 28
+    rows = 18
+    grid: list[list[bmesh.types.BMVert]] = []
+    vert_v: list[float] = []
+    vert_z: list[float] = []
+
+    for r in range(rows + 1):
+        v = r / rows  # 0 = front face opening rim, 1 = rear drooping tail tip
+        row_v = []
+        # Taper cross-section smoothly into a pointed medieval hood tail behind the head
+        tail_t = max(0.0, (v - 0.55) / 0.45)
+        open_scale = 1.0 - (tail_t ** 1.35) * 0.90
+        arch_rx = (head_r + 0.046) * open_scale + 0.006
+        arch_rz = (head_r + 0.056) * (1.0 - tail_t * 0.78)
+        center_y = head_c.y - 0.092 + v * 0.305
+        center_z = head_c.z - 0.002 + math.sin(v * math.pi * 0.72) * 0.026 - (tail_t ** 1.6) * 0.140
+        for c in range(cols + 1):
+            u = (c / cols) * 2.0 - 1.0  # -1..+1
+            # Sweep angle across arch: +/- 112 deg at front opening, narrowing slightly in back
+            max_ang = math.radians(112.0 - tail_t * 20.0)
+            ang = u * max_ang
+            x = math.sin(ang) * arch_rx
+            z = center_z + math.cos(ang) * arch_rz
+            y = center_y
+
+            # Peaked brow overhang at top-center of front opening
+            if v < 0.28:
+                rim_t = 1.0 - v / 0.28
+                brow_peak = math.exp(-((u / 0.34) ** 2))
+                y -= brow_peak * 0.028 * rim_t
+                z += brow_peak * 0.014 * rim_t
+                # Thick rolled front lip
+                roll = math.sin(rim_t * math.pi) * 0.009
+                x += math.sin(ang) * roll
+                z += math.cos(ang) * roll
+
+            # Tuck lower cheek edges smoothly down toward collar/shoulders
+            if abs(u) > 0.72 and v < 0.65:
+                flare_t = (abs(u) - 0.72) / 0.28
+                x += math.copysign(0.018 * flare_t, u)
+                z -= 0.068 * flare_t
+                y += 0.014 * flare_t
+
+            # Deep sculpted radial cloth folds radiating back toward the tail
+            fold = math.sin(u * math.pi * 5.0 + v * 2.4) * (0.0040 + 0.0060 * v * (1.0 - tail_t))
+            x += math.sin(ang) * fold
+            z += math.cos(ang) * fold * 0.85
+
+            # Guarantee generous clearance over skull & hair so ZERO hair pokes out
+            if v < 0.80:
+                rel = Vector((x, y, z)) - head_c
+                min_clear = head_r + 0.042
+                if rel.length < min_clear and rel.length > 1e-4:
+                    pushed = head_c + rel.normalized() * min_clear
+                    x, y, z = pushed.x, pushed.y, pushed.z
+
+            row_v.append(bm.verts.new(Vector((x, y, z))))
+            vert_v.append(v)
+            vert_z.append(z)
+        grid.append(row_v)
+
+    for r in range(rows):
+        for c in range(cols):
+            bm.faces.new((grid[r][c], grid[r][c + 1], grid[r + 1][c + 1], grid[r + 1][c]))
+
+    # Smooth elliptical shoulder mantle draping cleanly over collarbone/shoulders (zero chin pinch)
+    m_cols = 32
+    m_rows = 5
+    m_grid = []
+    mantle_top_z = head_c.z - head_r * 1.24
+    for r in range(m_rows + 1):
+        tv = r / m_rows
+        mz = mantle_top_z - tv * 0.088
+        m_rx = (head_r - 0.010) + tv * 0.105
+        m_ry = (head_r - 0.016) + tv * 0.064
+        row_m = []
+        for c in range(m_cols):
+            a = (c / m_cols) * math.tau
+            sx = math.sin(a) * m_rx
+            sy = head_c.y + math.cos(a) * m_ry + 0.010
+            fold = math.sin(a * 6.0) * 0.003 * tv
+            sz = mz - (abs(math.cos(a)) * 0.020 * tv)
+            row_m.append(bm.verts.new(Vector((sx, sy + fold, sz))))
+            vert_v.append(0.0)
+            vert_z.append(sz)
+        m_grid.append(row_m)
+    for r in range(m_rows):
+        for c in range(m_cols):
+            cn = (c + 1) % m_cols
+            bm.faces.new((m_grid[r][c], m_grid[r][cn], m_grid[r + 1][cn], m_grid[r + 1][c]))
+
+    bm.normal_update()
+    mesh = bpy.data.meshes.new(f"{name}Mesh")
+    bm.to_mesh(mesh)
+    bm.free()
+    for p in mesh.polygons:
+        p.use_smooth = True
+
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+
+    sm = obj.modifiers.new("SmoothHood", "SMOOTH")
+    sm.factor = 0.50
+    sm.iterations = 4
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.modifier_apply(modifier=sm.name)
+
+    sol = obj.modifiers.new("Solidify", "SOLIDIFY")
+    sol.thickness = 0.007
+    sol.offset = 1.0
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.modifier_apply(modifier=sol.name)
+
+    obj.data.materials.append(_make_mat("StudioHoodMat", (0.24, 0.27, 0.31, 1.0), 0.60))
+
+    if arm_obj is not None and "Head" in arm_obj.data.bones:
+        vg_head = obj.vertex_groups.new(name="Head")
+        vg_chest = obj.vertex_groups.new(name="UpperChest")
+        z_low = head_c.z - head_r * 1.45
+        z_high = head_c.z - head_r * 0.55
+        for vi, v in enumerate(obj.data.vertices):
+            wz = v.co.z
+            if wz >= z_high:
+                vg_head.add([vi], 1.0, "REPLACE")
+            elif wz <= z_low:
+                vg_chest.add([vi], 1.0, "REPLACE")
+            else:
+                t = (wz - z_low) / max(1e-4, z_high - z_low)
+                vg_head.add([vi], t, "REPLACE")
+                vg_chest.add([vi], 1.0 - t, "REPLACE")
+        obj.parent = arm_obj
+        amod = obj.modifiers.new("Armature", "ARMATURE")
+        amod.object = arm_obj
+
+    return obj
 
 
 def build_rogue_facemask(
     body_obj: bpy.types.Object,
     arm_obj: bpy.types.Object | None = None,
 ) -> bpy.types.Object:
-    """Sleek sculpted folded cloth bandana/half-mask across nose bridge & jaw (ZERO lip imprint)."""
-    # Compute head center from actual body height / vertices in face region
+    """Face-conformed sculpted folded cloth half-mask (snug via closest_point_on_mesh + smooth)."""
     head_pts = [body_obj.matrix_world @ v.co for v in body_obj.data.vertices if v.co.z >= 1.30]
+    hc_x = sum(p.x for p in head_pts) / len(head_pts) if head_pts else 0.0
     hc_y = sum(p.y for p in head_pts) / len(head_pts) if head_pts else 0.0
     nose_z = 1.350
     if arm_obj is not None and "Head" in arm_obj.data.bones:
         hb = arm_obj.data.bones["Head"]
-        nose_z = (hb.head_local.z + hb.tail_local.z) * 0.5 - 0.056
+        nose_z = (hb.head_local.z + hb.tail_local.z) * 0.5 - 0.048
+
+    body_inv = body_obj.matrix_world.inverted()
+    body_mw = body_obj.matrix_world
+    nmat = body_mw.to_3x3()
 
     bm = bmesh.new()
-    cols = 18
-    rows = 7
+    cols = 20
+    rows = 8
     grid = []
     for r in range(rows + 1):
         v = r / rows
         row_v = []
         for c in range(cols + 1):
             u = (c / cols) * 2.0 - 1.0
-            ang = u * math.radians(74.0)
-            rx = 0.068 + v * 0.007
-            ry = 0.088 + math.cos(u * math.pi * 0.5) * 0.014
-            x = math.sin(ang) * rx
-            y = hc_y - math.cos(ang) * ry
-            top_z = nose_z + 0.006 * (1.0 - abs(u))
-            bot_z = nose_z - 0.090 - 0.020 * (1.0 - abs(u))
+            ang = u * math.radians(82.0)
+            top_z = nose_z + 0.008 * (1.0 - abs(u) * 0.65)
+            bot_z = nose_z - 0.095 - 0.018 * (1.0 - abs(u))
             z = top_z + (bot_z - top_z) * v
-            pleat = math.sin(v * math.pi * 3.5 + abs(u) * 2.0) * 0.0026 * math.cos(u * math.pi * 0.45)
-            row_v.append(bm.verts.new(Vector((x, y - pleat, z))))
+            ray_dir = Vector((math.sin(ang), -math.cos(ang), 0.0)).normalized()
+            probe = Vector((hc_x, hc_y, z)) + ray_dir * 0.20
+            hit, loc, nrm, _ = body_obj.closest_point_on_mesh(body_inv @ probe)
+            if hit:
+                wp = body_mw @ loc
+                wn = (nmat @ nrm).normalized()
+                pt = wp + wn * 0.0048
+            else:
+                pt = Vector((hc_x + math.sin(ang) * 0.068, hc_y - math.cos(ang) * 0.088, z))
+            row_v.append(bm.verts.new(pt))
         grid.append(row_v)
     for r in range(rows):
         for c in range(cols):
@@ -511,8 +794,29 @@ def build_rogue_facemask(
         p.use_smooth = True
     obj = bpy.data.objects.new("Head_Facemask", mesh)
     bpy.context.scene.collection.objects.link(obj)
+
+    # Smooth 6 iterations so cloth spans cleanly over nose/chin with ZERO lip imprint
+    sm = obj.modifiers.new("SmoothMask", "SMOOTH")
+    sm.factor = 0.65
+    sm.iterations = 6
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.modifier_apply(modifier=sm.name)
+
+    # Add subtle horizontal cloth pleats after smoothing
+    bm_p = bmesh.new()
+    bm_p.from_mesh(obj.data)
+    bm_p.normal_update()
+    for vert in bm_p.verts:
+        pleat = math.sin(vert.co.z * 145.0) * 0.0018
+        vert.co += vert.normal * (0.002 + pleat)
+    bm_p.to_mesh(obj.data)
+    bm_p.free()
+
     sol = obj.modifiers.new("Solidify", "SOLIDIFY")
-    sol.thickness = 0.0038
+    sol.thickness = 0.0032
+    sol.offset = 1.0
     bpy.ops.object.select_all(action="DESELECT")
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj

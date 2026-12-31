@@ -12,7 +12,11 @@ import math
 import bpy
 from mathutils import Vector
 
-from studio_humanoid_rig import STUDIO_HERO_HEIGHT_M, set_pose_world_euler
+from studio_humanoid_rig import (
+    STUDIO_HERO_HEIGHT_M,
+    set_arm_pose_anatomical,
+    set_pose_world_euler,
+)
 
 
 def _reset_pose(arm_obj: bpy.types.Object) -> None:
@@ -173,19 +177,19 @@ def _author_locomotion_clip(
             set_pose_world_euler(arm_obj, f"LowerLeg.{sfx}", rx=knee_rx)
             set_pose_world_euler(arm_obj, f"Foot.{sfx}", rx=ankle_rx)
 
-        # Arms: drop naturally from A-pose down along torso sides, swing opposite legs
-        arm_drop = math.radians(36.0)
-        for sfx, sx, ph in (("L", 1.0, phase), ("R", -1.0, phase + math.pi)):
+        # Arms: anatomical drop from A-pose down along torso sides, pure sagittal swing opposite legs
+        for sfx, ph in (("L", phase), ("R", phase + math.pi)):
             swing = math.sin(ph)
-            # Negative ry rotates +X arm downward; positive ry rotates -X arm downward
-            set_pose_world_euler(
+            elbow_deg = elbow_base_deg + max(0.0, swing) * elbow_pump_deg
+            set_arm_pose_anatomical(
                 arm_obj,
-                f"UpperArm.{sfx}",
-                rx=swing * math.radians(arm_swing_deg),
-                ry=sx * arm_drop,
+                sfx,
+                drop_deg=36.0,
+                swing_forward_deg=swing * arm_swing_deg,
+                elbow_flex_deg=elbow_deg,
+                out_deg=4.0,
+                wrist_curl_deg=6.0,
             )
-            elbow_deg = elbow_base_deg + max(0.0, -swing) * elbow_pump_deg
-            set_pose_world_euler(arm_obj, f"LowerArm.{sfx}", rx=-math.radians(elbow_deg))
 
         _relax_cape(
             arm_obj,
@@ -201,7 +205,6 @@ def _author_locomotion_clip(
 
 def _author_idle_clip(arm_obj: bpy.types.Object, name: str, frames: int, combat: bool) -> None:
     act = _begin_action(arm_obj, name)
-    arm_drop = math.radians(38.0 if not combat else 28.0)
     for fi in range(frames + 1):
         f = 1 + fi
         ph = (fi / frames) * math.tau
@@ -215,16 +218,28 @@ def _author_idle_clip(arm_obj: bpy.types.Object, name: str, frames: int, combat:
         set_pose_world_euler(arm_obj, "Chest", rx=(0.06 if combat else 0.0) + br * 0.018, rz=math.radians(8.0) if combat else 0.0)
         set_pose_world_euler(arm_obj, "Head", rx=-0.06 if combat else br * 0.012)
 
-        for sfx, sx in (("L", 1.0), ("R", -1.0)):
+        for sfx in ("L", "R"):
             if combat:
                 set_pose_world_euler(arm_obj, f"UpperLeg.{sfx}", rx=math.radians(-14.0 if sfx == "L" else 8.0))
                 set_pose_world_euler(arm_obj, f"LowerLeg.{sfx}", rx=math.radians(22.0))
                 set_pose_world_euler(arm_obj, f"Foot.{sfx}", rx=math.radians(-8.0 if sfx == "L" else -30.0))
-                set_pose_world_euler(arm_obj, f"UpperArm.{sfx}", rx=math.radians(-24.0 if sfx == "L" else -16.0), ry=sx * arm_drop)
-                set_pose_world_euler(arm_obj, f"LowerArm.{sfx}", rx=math.radians(-68.0 if sfx == "L" else -52.0))
+                set_arm_pose_anatomical(
+                    arm_obj,
+                    sfx,
+                    drop_deg=34.0,
+                    swing_forward_deg=24.0 if sfx == "L" else 16.0,
+                    elbow_flex_deg=68.0 if sfx == "L" else 52.0,
+                    out_deg=6.0,
+                )
             else:
-                set_pose_world_euler(arm_obj, f"UpperArm.{sfx}", rx=br * 0.02, ry=sx * arm_drop)
-                set_pose_world_euler(arm_obj, f"LowerArm.{sfx}", rx=math.radians(-12.0))
+                set_arm_pose_anatomical(
+                    arm_obj,
+                    sfx,
+                    drop_deg=38.0,
+                    swing_forward_deg=-br * 1.2,
+                    elbow_flex_deg=14.0 + br * 1.5,
+                    out_deg=3.0,
+                )
 
         _relax_cape(arm_obj, extra_pitch=math.radians(4.0 if combat else 2.0), wave_amp=math.radians(1.8), phase=ph)
         _key_all_bones(arm_obj, f)
@@ -238,8 +253,8 @@ def _author_oneshot_action(arm_obj: bpy.types.Object, name: str, frames: int, po
         p = fi / frames
         _reset_pose(arm_obj)
         # Default relaxed arms down before action modifier
-        set_pose_world_euler(arm_obj, "UpperArm.L", ry=math.radians(36.0))
-        set_pose_world_euler(arm_obj, "UpperArm.R", ry=math.radians(-36.0))
+        set_arm_pose_anatomical(arm_obj, "L", drop_deg=36.0, swing_forward_deg=0.0, elbow_flex_deg=12.0, out_deg=3.0)
+        set_arm_pose_anatomical(arm_obj, "R", drop_deg=36.0, swing_forward_deg=0.0, elbow_flex_deg=12.0, out_deg=3.0)
         pose_fn(arm_obj, p)
         _relax_cape(arm_obj, extra_pitch=math.radians(8.0 * math.sin(p * math.pi)), wave_amp=math.radians(2.0), phase=p * math.tau)
         _key_all_bones(arm_obj, f)
@@ -251,26 +266,32 @@ def _pose_slash(arm: bpy.types.Object, p: float) -> None:
     if p < 0.30:
         t = p / 0.30
         set_pose_world_euler(arm, "Chest", rz=math.radians(-28.0 * t), rx=math.radians(-8.0 * t))
-        set_pose_world_euler(arm, "UpperArm.R", rx=math.radians(-105.0 * t), ry=math.radians(-22.0))
-        set_pose_world_euler(arm, "LowerArm.R", rx=math.radians(-35.0 * t))
+        set_arm_pose_anatomical(
+            arm, "R", drop_deg=36.0, swing_forward_deg=105.0 * t, elbow_flex_deg=35.0 * t, out_deg=14.0 * t
+        )
     elif p < 0.62:
         t = (p - 0.30) / 0.32
         set_pose_world_euler(arm, "Chest", rz=math.radians(-28.0 + 62.0 * t), rx=math.radians(14.0 * t))
-        set_pose_world_euler(arm, "UpperArm.R", rx=math.radians(-105.0 + 135.0 * t), ry=math.radians(-28.0))
-        set_pose_world_euler(arm, "LowerArm.R", rx=math.radians(-20.0))
+        set_arm_pose_anatomical(
+            arm, "R", drop_deg=36.0, swing_forward_deg=105.0 - 135.0 * t, elbow_flex_deg=24.0, out_deg=8.0
+        )
     else:
         t = 1.0 - (p - 0.62) / 0.38
         set_pose_world_euler(arm, "Chest", rz=math.radians(34.0 * t), rx=math.radians(14.0 * t))
-        set_pose_world_euler(arm, "UpperArm.R", rx=math.radians(30.0 * t), ry=math.radians(-32.0))
-    set_pose_world_euler(arm, "UpperArm.L", rx=math.radians(18.0 * arc), ry=math.radians(36.0))
-    set_pose_world_euler(arm, "LowerArm.L", rx=math.radians(-24.0 * arc))
+        set_arm_pose_anatomical(
+            arm, "R", drop_deg=36.0, swing_forward_deg=-30.0 * t, elbow_flex_deg=12.0 + 12.0 * t, out_deg=4.0
+        )
+    set_arm_pose_anatomical(
+        arm, "L", drop_deg=36.0, swing_forward_deg=-18.0 * arc, elbow_flex_deg=24.0 * arc + 10.0, out_deg=4.0
+    )
 
 
 def _pose_interact(arm: bpy.types.Object, p: float) -> None:
     arc = math.sin(p * math.pi)
     set_pose_world_euler(arm, "Chest", rx=math.radians(10.0 * arc))
-    set_pose_world_euler(arm, "UpperArm.R", rx=math.radians(-62.0 * arc), ry=math.radians(-32.0))
-    set_pose_world_euler(arm, "LowerArm.R", rx=math.radians(-26.0 * arc))
+    set_arm_pose_anatomical(
+        arm, "R", drop_deg=36.0, swing_forward_deg=62.0 * arc, elbow_flex_deg=26.0 * arc + 10.0, out_deg=4.0
+    )
 
 
 def _pose_open_chest(arm: bpy.types.Object, p: float) -> None:
@@ -278,25 +299,27 @@ def _pose_open_chest(arm: bpy.types.Object, p: float) -> None:
     hips_pb = arm.pose.bones["Hips"]
     hips_pb.location = hips_pb.bone.matrix_local.to_3x3().inverted() @ Vector((0.0, 0.0, -0.055 * arc))
     set_pose_world_euler(arm, "Chest", rx=math.radians(18.0 * arc))
-    for sfx, sx in (("L", 1.0), ("R", -1.0)):
-        set_pose_world_euler(arm, f"UpperArm.{sfx}", rx=math.radians(-78.0 * arc), ry=sx * math.radians(28.0))
-        set_pose_world_euler(arm, f"LowerArm.{sfx}", rx=math.radians(-30.0 * arc))
+    for sfx in ("L", "R"):
+        set_arm_pose_anatomical(
+            arm, sfx, drop_deg=36.0, swing_forward_deg=78.0 * arc, elbow_flex_deg=30.0 * arc + 10.0, out_deg=8.0
+        )
 
 
 def _pose_talk(arm: bpy.types.Object, p: float) -> None:
     arc = math.sin(p * math.pi)
     nod = math.sin(p * math.tau * 1.5) * math.radians(8.0) * arc
     set_pose_world_euler(arm, "Head", rx=nod)
-    set_pose_world_euler(arm, "UpperArm.R", rx=math.radians(-42.0 * arc), ry=math.radians(-32.0))
-    set_pose_world_euler(arm, "LowerArm.R", rx=math.radians(-58.0 * arc))
+    set_arm_pose_anatomical(
+        arm, "R", drop_deg=36.0, swing_forward_deg=42.0 * arc, elbow_flex_deg=58.0 * arc + 10.0, out_deg=4.0
+    )
 
 
 def _pose_hit(arm: bpy.types.Object, p: float) -> None:
     arc = math.sin(p * math.pi)
     set_pose_world_euler(arm, "Chest", rx=math.radians(-24.0 * arc))
     set_pose_world_euler(arm, "Head", rx=math.radians(-16.0 * arc))
-    set_pose_world_euler(arm, "UpperArm.L", rx=math.radians(-22.0 * arc), ry=math.radians(32.0))
-    set_pose_world_euler(arm, "UpperArm.R", rx=math.radians(-22.0 * arc), ry=math.radians(-32.0))
+    set_arm_pose_anatomical(arm, "L", drop_deg=36.0, swing_forward_deg=22.0 * arc, elbow_flex_deg=26.0 * arc + 10.0, out_deg=6.0)
+    set_arm_pose_anatomical(arm, "R", drop_deg=36.0, swing_forward_deg=22.0 * arc, elbow_flex_deg=26.0 * arc + 10.0, out_deg=6.0)
 
 
 def author_shared_clips(arm_obj: bpy.types.Object) -> dict[str, float]:

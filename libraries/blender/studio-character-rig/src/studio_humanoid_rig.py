@@ -12,7 +12,7 @@ from typing import Iterable
 
 import bmesh
 import bpy
-from mathutils import Euler, Matrix, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 STUDIO_HERO_HEIGHT_M = 1.52
 
@@ -86,6 +86,70 @@ def rescale_mesh_to_height(
 
     bpy.context.view_layer.update()
     return scale
+
+
+def set_pose_world_quat(
+    arm_obj: bpy.types.Object,
+    bone_name: str,
+    q_world: Quaternion,
+) -> None:
+    """Rotate a pose bone using a character-space quaternion delta stored in pose-local space."""
+    pb = arm_obj.pose.bones.get(bone_name)
+    if pb is None:
+        return
+    pb.rotation_mode = "QUATERNION"
+    rest_q = pb.bone.matrix_local.to_quaternion()
+    pb.rotation_quaternion = rest_q.inverted() @ q_world @ rest_q
+
+
+def set_arm_pose_anatomical(
+    arm_obj: bpy.types.Object,
+    side: str,
+    drop_deg: float = 36.0,
+    swing_forward_deg: float = 0.0,
+    elbow_flex_deg: float = 12.0,
+    out_deg: float = 0.0,
+    wrist_curl_deg: float = 0.0,
+) -> None:
+    """Pose UpperArm/LowerArm/Hand anatomically from A-pose with zero outward elbow splay.
+
+    Applies adduction (`drop_deg - out_deg`) first, then pure sagittal forward/back swing
+    around world +X (`swing_forward_deg > 0` swings forward toward -Y), and finally bends
+    the elbow strictly in the post-parent sagittal plane (`elbow_flex_deg > 0` bends forearm
+    forward/up toward -Y/+Z).
+    """
+    sfx = "L" if side.upper().startswith("L") else "R"
+    sx = 1.0 if sfx == "L" else -1.0
+
+    adduct = math.radians(drop_deg - out_deg)
+    swing = math.radians(-swing_forward_deg)
+    q_drop = Euler((0.0, sx * adduct, 0.0), "XYZ").to_quaternion()
+    q_swing = Euler((swing, 0.0, 0.0), "XYZ").to_quaternion()
+    q_upper = q_swing @ q_drop
+
+    pb_u = arm_obj.pose.bones.get(f"UpperArm.{sfx}")
+    if pb_u is not None:
+        pb_u.rotation_mode = "QUATERNION"
+        rest_u = pb_u.bone.matrix_local.to_quaternion()
+        pb_u.rotation_quaternion = rest_u.inverted() @ q_upper @ rest_u
+
+    pb_l = arm_obj.pose.bones.get(f"LowerArm.{sfx}")
+    if pb_l is not None:
+        pb_l.rotation_mode = "QUATERNION"
+        rest_l = pb_l.bone.matrix_local.to_quaternion()
+        q_hinge = Euler((math.radians(-elbow_flex_deg), 0.0, 0.0), "XYZ").to_quaternion()
+        posed_l = q_upper @ rest_l
+        pb_l.rotation_quaternion = posed_l.inverted() @ q_hinge @ posed_l
+
+    if abs(wrist_curl_deg) > 1e-3:
+        pb_h = arm_obj.pose.bones.get(f"Hand.{sfx}")
+        if pb_h is not None:
+            pb_h.rotation_mode = "QUATERNION"
+            rest_h = pb_h.bone.matrix_local.to_quaternion()
+            q_hand_parent = Euler((math.radians(-elbow_flex_deg), 0.0, 0.0), "XYZ").to_quaternion() @ q_upper
+            q_curl = Euler((0.0, sx * math.radians(-wrist_curl_deg), 0.0), "XYZ").to_quaternion()
+            posed_h = q_hand_parent @ rest_h
+            pb_h.rotation_quaternion = posed_h.inverted() @ q_curl @ posed_h
 
 
 def set_pose_world_euler(
@@ -174,7 +238,9 @@ def build_studio_humanoid_armature(
         shld = _vgroup_centroid(body_obj, f"joint-{side}-shoulder", (sx * 0.155, 0.0, 1.23))
         elbw = _vgroup_centroid(body_obj, f"joint-{side}-elbow", (sx * 0.31, 0.0, 1.06))
         hand = _vgroup_centroid(body_obj, f"joint-{side}-hand", (sx * 0.45, 0.0, 0.91))
-        hand_tip = hand + (hand - elbw).normalized() * 0.085
+        hand_dir = (hand - elbw).normalized()
+        palm = hand + hand_dir * 0.032
+        hand_tip = hand + hand_dir * 0.085
 
         add_bone(f"Shoulder.{sfx}", clav, shld, "UpperChest", False, Vector((0.0, 0.0, 1.0)))
         add_bone(f"UpperArm.{sfx}", shld, elbw, f"Shoulder.{sfx}", True, Vector((0.0, 0.0, 1.0)))
@@ -182,18 +248,19 @@ def build_studio_humanoid_armature(
         add_bone(f"Hand.{sfx}", hand, hand_tip, f"LowerArm.{sfx}", True, Vector((0.0, 0.0, 1.0)))
         add_bone(
             f"WeaponSocket.{sfx}",
-            hand_tip,
-            hand_tip + Vector((0.0, -0.055, 0.0)),
+            palm,
+            palm + Vector((0.0, -0.055, 0.0)),
             f"Hand.{sfx}",
             False,
             Vector((0.0, 0.0, 1.0)),
         )
         add_bone(
             f"SheathSocket.{sfx}",
-            pelvis + Vector((sx * 0.15, 0.055, -0.02)),
-            pelvis + Vector((sx * 0.17, 0.11, -0.13)),
+            pelvis + Vector((sx * 0.175, 0.015, -0.05)),
+            pelvis + Vector((sx * 0.195, 0.075, -0.26)),
             "Hips",
             False,
+            Vector((0.0, 0.0, 1.0)),
         )
 
         hip_j = _vgroup_centroid(body_obj, f"joint-{side}-upper-leg", (sx * 0.085, 0.0, 0.78))

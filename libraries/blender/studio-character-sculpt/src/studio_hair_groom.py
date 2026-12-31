@@ -166,8 +166,9 @@ def project_curve_onto_scalp(
     projected: list[Vector] = []
     n = len(dense)
     for i, pt in enumerate(dense):
-        is_free_tip = (i >= n - 3) and (pt.z < skull_floor_z)
-        # Keep free hanging tips neatly tucked close to the head (never snapping out onto shoulders)
+        is_free_tip = (i >= n - 3) and (pt.z < skull_floor_z) and (pt.y < head_c.y + 0.03)
+        # Keep lower front/side free hanging tips neatly tucked close to the head,
+        # but always project rear crown/occipital locks onto the true skull surface.
         if is_free_tip:
             projected.append(pt)
             continue
@@ -197,15 +198,15 @@ def _build_scalp_cap(body_obj: bpy.types.Object, head_c: Vector, head_r: float) 
     for v in bm.verts:
         p = body_obj.matrix_world @ v.co
         rel = p - head_c
-        is_back_or_top = (rel.z > head_r * 0.42 and rel.y > -head_r * 0.85) or (
-            rel.y > head_r * 0.14 and rel.z > -head_r * 0.68
+        is_back_or_top = (rel.z > head_r * 0.36 and rel.y > -head_r * 0.85) or (
+            rel.y > head_r * 0.08 and rel.z > -head_r * 0.85
         )
-        if not is_back_or_top or rel.length > head_r * 1.42:
+        if not is_back_or_top or rel.length > head_r * 1.45:
             to_del.append(v)
     if to_del:
         bmesh.ops.delete(bm, geom=to_del, context="VERTS")
     for v in bm.verts:
-        v.co += v.normal * 0.005
+        v.co += v.normal * 0.0045
     mesh = bpy.data.meshes.new("_HairScalpCapMesh")
     bm.to_mesh(mesh)
     bm.free()
@@ -246,8 +247,11 @@ def groom_hair_preset(
         proj = project_curve_onto_scalp(body_obj, raw_pts, head_c, skull_floor_z, outward_offset_m=off)
         _add_lock_spline(cd, proj)
 
+    is_hooded = preset == "hooded_fringe"
+    rear_off = 0.0035 if is_hooded else 0.012
+
     # 1. Layered asymmetrical bangs / fringe framing brow & temples (7 locks)
-    bang_len = 0.22 if preset == "hooded_fringe" else (0.14 if preset == "short_heroic" else 0.19)
+    bang_len = 0.24 if is_hooded else (0.14 if preset == "short_heroic" else 0.19)
     for ox, tx, tz in (
         (0.22, -0.58, bang_len - 0.04),
         (0.16, -0.34, bang_len + 0.04),
@@ -259,55 +263,70 @@ def groom_hair_preset(
     ):
         add_projected(
             [
-                pt(ox, -0.32, 1.06),
-                pt((ox + tx) * 0.5, -0.88, 0.82),
-                pt(tx * 0.94, -1.04, 0.48),
-                pt(tx, -0.96, tz),
+                pt(ox, -0.32, 1.00 if is_hooded else 1.06),
+                pt((ox + tx) * 0.5, -0.86 if is_hooded else -0.88, 0.78 if is_hooded else 0.82),
+                pt(tx * 0.90 if is_hooded else tx * 0.94, -1.00 if is_hooded else -1.04, 0.46 if is_hooded else 0.48),
+                pt(tx * 0.92 if is_hooded else tx, -0.94 if is_hooded else -0.96, tz),
             ],
-            off=0.012,
+            off=0.007 if is_hooded else 0.012,
         )
 
     # 2. Full crown-to-nape overlapping ribbons (11 locks — 100% rear dome coverage!)
     for i in range(-5, 6):
         u = i / 5.0  # -1..+1
-        drop_z = -0.72 if preset == "rogue_swept" else (-0.44 if preset == "short_heroic" else -0.60)
-        lat = u * 0.88
+        drop_z = -0.72 if preset == "rogue_swept" else (-0.36 if is_hooded else -0.44)
+        lat = u * (0.80 if is_hooded else 0.88)
         add_projected(
             [
-                pt(lat * 0.45, -0.46, 1.06),
-                pt(lat * 0.72, 0.08, 1.14 - abs(u) * 0.12),
-                pt(lat * 0.92, 0.72, 0.78 - abs(u) * 0.14),
-                pt(lat * 0.96, 1.06, 0.18 - abs(u) * 0.12),
-                pt(lat * 0.88, 1.04, -0.28 + abs(u) * 0.04),
-                pt(lat * 0.78, 0.92, drop_z + abs(u) * 0.10),
+                pt(lat * 0.45, -0.44, 0.98 if is_hooded else 1.06),
+                pt(lat * 0.70, 0.08, (0.98 if is_hooded else 1.14) - abs(u) * 0.12),
+                pt(lat * 0.86, 0.66 if is_hooded else 0.72, 0.70 - abs(u) * 0.14),
+                pt(lat * 0.90, 0.94 if is_hooded else 1.06, 0.16 - abs(u) * 0.12),
+                pt(lat * 0.84, 0.92 if is_hooded else 1.04, -0.26 + abs(u) * 0.04),
+                pt(lat * 0.74, 0.84 if is_hooded else 0.92, drop_z + abs(u) * 0.10),
             ],
-            off=0.012,
+            off=rear_off,
         )
 
-    # 3. Layered side locks framing temples & ears (6 locks)
+    # 3. Layered side locks framing temples cleanly (stay tucked close so ears never flare them)
     for side in (-1.0, 1.0):
-        for j, (y_off, z_drop) in enumerate(((-0.22, -0.34), (0.06, -0.48), (0.34, -0.58))):
-            add_projected(
-                [
-                    pt(side * (0.56 + j * 0.05), y_off * 0.35, 0.84 - j * 0.08),
-                    pt(side * 0.96, y_off + 0.10, 0.42 - j * 0.06),
-                    pt(side * 1.04, y_off + 0.24, -0.06 - j * 0.08),
-                    pt(side * 0.92, y_off + 0.32, z_drop),
-                ],
-                off=0.012,
-            )
+        for j, (y_off, z_drop) in enumerate(((-0.26, -0.28), (-0.08, -0.38), (0.16, -0.44))):
+            if is_hooded:
+                # Keep straight cheek-skimming path without projecting onto ear tips
+                _add_lock_spline(
+                    cd,
+                    _catmull_rom_resample(
+                        [
+                            pt(side * (0.58 + j * 0.04), y_off * 0.35, 0.78 - j * 0.06),
+                            pt(side * 0.86, y_off + 0.04, 0.40 - j * 0.05),
+                            pt(side * 0.89, y_off + 0.10, -0.02 - j * 0.06),
+                            pt(side * 0.82, y_off + 0.14, z_drop),
+                        ],
+                        samples=14,
+                    ),
+                )
+            else:
+                add_projected(
+                    [
+                        pt(side * (0.56 + j * 0.05), y_off * 0.35, 0.84 - j * 0.08),
+                        pt(side * 0.96, y_off + 0.10, 0.42 - j * 0.06),
+                        pt(side * 1.04, y_off + 0.24, -0.06 - j * 0.08),
+                        pt(side * 0.92, y_off + 0.32, z_drop),
+                    ],
+                    off=0.012,
+                )
 
     # 4. Lush lower nape filler locks (7 locks)
     for i in range(-3, 4):
-        ox = i * 0.22
+        ox = i * 0.20 if is_hooded else i * 0.22
         add_projected(
             [
-                pt(ox * 0.68, 0.60, 0.48),
-                pt(ox * 0.88, 1.00, 0.08),
-                pt(ox * 0.86, 0.98, -0.38 + abs(i) * 0.04),
-                pt(ox * 0.74, 0.84, -0.78 + abs(i) * 0.06),
+                pt(ox * 0.64, 0.56 if is_hooded else 0.60, 0.42 if is_hooded else 0.48),
+                pt(ox * 0.82, 0.90 if is_hooded else 1.00, 0.04 if is_hooded else 0.08),
+                pt(ox * 0.80, 0.88 if is_hooded else 0.98, -0.32 + abs(i) * 0.04),
+                pt(ox * 0.70, 0.78 if is_hooded else 0.84, (-0.54 if is_hooded else -0.78) + abs(i) * 0.06),
             ],
-            off=0.013,
+            off=rear_off,
         )
 
     guides = bpy.data.objects.new("_StudioHairGuides", cd)
