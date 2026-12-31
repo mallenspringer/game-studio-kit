@@ -1,7 +1,8 @@
 """Blender 5.2 Geometry Nodes sculpted tabletop miniature hair grooming (`StudioHairClumps`).
 
-Uses `closest_point_on_mesh` scalp projection so crown, side, AND rear/nape locks hug
-the skull cleanly with zero bald patches, then converts to a clean Head-weighted mesh.
+Uses dense POLY curves with Catmull-Rom interpolation + per-sample `closest_point_on_mesh`
+scalp projection so crown, side, AND rear/nape locks hug the skull cleanly with ZERO
+convex-hull inward pull or back-of-head bald patches.
 """
 
 from __future__ import annotations
@@ -16,9 +17,9 @@ from mathutils import Vector
 def create_fluted_profile_curve(
     name: str = "StudioHairLockProfile",
     ridge_count: int = 6,
-    ridge_depth: float = 0.28,
-    flattening: float = 0.62,
-    samples: int = 40,
+    ridge_depth: float = 0.30,
+    flattening: float = 0.60,
+    samples: int = 36,
 ) -> bpy.types.Object:
     curve_data = bpy.data.curves.new(name=name, type="CURVE")
     curve_data.dimensions = "2D"
@@ -39,9 +40,9 @@ def create_fluted_profile_curve(
 def build_studio_hair_clumps_nodegroup(
     name: str = "StudioHairClumps",
     profile_obj: bpy.types.Object | None = None,
-    base_radius: float = 0.021,
-    tip_taper: float = 1.18,
-    twist_radians: float = 0.40,
+    base_radius: float = 0.022,
+    tip_taper: float = 1.15,
+    twist_radians: float = 0.38,
     resample_count: int = 16,
 ) -> bpy.types.NodeTree:
     old = bpy.data.node_groups.get(name)
@@ -67,10 +68,10 @@ def build_studio_hair_clumps_nodegroup(
     n_spline_p = nodes.new("GeometryNodeSplineParameter")
     n_ramp = nodes.new("ShaderNodeFloatCurve")
     pts = n_ramp.mapping.curves[0].points
-    pts[0].location = (0.0, 0.74)
+    pts[0].location = (0.0, 0.76)
     pts[1].location = (1.0, 0.08)
-    pts.new(0.16, 1.0)
-    pts.new(0.62, 0.72)
+    pts.new(0.18, 1.0)
+    pts.new(0.64, 0.74)
     n_ramp.mapping.update()
 
     n_pow = nodes.new("ShaderNodeMath")
@@ -107,7 +108,6 @@ def build_studio_hair_clumps_nodegroup(
 
     links.new(n_set_tilt.outputs["Curve"], n_c2m.inputs["Curve"])
     links.new(n_obj_info.outputs["Geometry"], n_c2m.inputs["Profile Curve"])
-    # Blender 5.2 CurveToMesh drives profile width via the Scale socket.
     if "Scale" in n_c2m.inputs:
         links.new(n_mul_r.outputs["Value"], n_c2m.inputs["Scale"])
 
@@ -121,42 +121,69 @@ def _head_center_and_radius(body_obj: bpy.types.Object, arm_obj: bpy.types.Objec
         hb = arm_obj.data.bones["Head"]
         hc = arm_obj.matrix_world @ ((hb.head_local + hb.tail_local) * 0.5)
         h_len = (hb.tail_local - hb.head_local).length
-        return Vector((hc.x, hc.y + 0.008, hc.z + h_len * 0.06)), max(0.088, h_len * 0.54)
-    # Fallback from body AABB top
+        return Vector((hc.x, hc.y + 0.008, hc.z + h_len * 0.05)), max(0.088, h_len * 0.54)
     zs = [v.co.z for v in body_obj.data.vertices]
     zmax = max(zs) if zs else 1.52
     return Vector((0.0, 0.008, zmax - 0.115)), 0.095
 
 
+def _catmull_rom_resample(points: list[Vector], samples: int = 14) -> list[Vector]:
+    """Smoothly interpolate control points into dense polyline samples."""
+    if len(points) < 2:
+        return list(points)
+    ext = [points[0] + (points[0] - points[1])] + list(points) + [points[-1] + (points[-1] - points[-2])]
+    n_seg = len(points) - 1
+    out: list[Vector] = []
+    for i in range(samples):
+        u = (i / max(1, samples - 1)) * n_seg
+        seg = min(n_seg - 1, int(u))
+        t = u - seg
+        t2 = t * t
+        t3 = t2 * t
+        p0, p1, p2, p3 = ext[seg], ext[seg + 1], ext[seg + 2], ext[seg + 3]
+        val = 0.5 * (
+            (2.0 * p1)
+            + (-p0 + p2) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+        )
+        out.append(val)
+    return out
+
+
 def project_curve_onto_scalp(
     body_obj: bpy.types.Object,
     points: list[Vector],
+    head_c: Vector,
     skull_floor_z: float,
-    outward_offset_m: float = 0.011,
+    outward_offset_m: float = 0.012,
 ) -> list[Vector]:
-    """Project upper/mid lock control points outward from the actual skull mesh surface."""
+    """Dense Catmull-Rom resample + outside-in spherical projection onto true outer skull surface."""
+    dense = _catmull_rom_resample(points, samples=14)
     inv = body_obj.matrix_world.inverted()
     mw = body_obj.matrix_world
     nmat = mw.to_3x3()
     projected: list[Vector] = []
-    n = len(points)
-    for i, pt in enumerate(points):
-        # Root & mid-skull points always snap outside the skull; free tips can flare slightly.
-        is_free_tip = (i == n - 1) and (pt.z < skull_floor_z)
-        hit, loc, nrm, _ = body_obj.closest_point_on_mesh(inv @ pt)
+    n = len(dense)
+    for i, pt in enumerate(dense):
+        is_free_tip = (i >= n - 3) and (pt.z < skull_floor_z)
+        # Keep free hanging tips neatly tucked close to the head (never snapping out onto shoulders)
+        if is_free_tip:
+            projected.append(pt)
+            continue
+        ray_dir = pt - head_c
+        if ray_dir.length < 1e-4:
+            ray_dir = Vector((0.0, 0.0, 1.0))
+        ray_dir.normalize()
+        probe = head_c + ray_dir * 0.24
+        hit, loc, nrm, _ = body_obj.closest_point_on_mesh(inv @ probe)
         if hit:
             wloc = mw @ loc
-            wnrm = (nmat @ nrm).normalized()
-            radial = pt - wloc
-            if is_free_tip:
-                if radial.dot(wnrm) < outward_offset_m * 0.65:
-                    projected.append(wloc + wnrm * (outward_offset_m * 0.65))
-                else:
-                    projected.append(pt)
+            # Clamp distance from head_c so locks never jump onto neck/shoulders
+            if (wloc - head_c).length > 0.145:
+                projected.append(pt)
             else:
-                # Guarantee chord between NURBS control points stays cleanly outside curved skull
-                lift = outward_offset_m + (0.010 if i in (1, 2, 3) else 0.004)
-                projected.append(wloc + wnrm * lift)
+                projected.append(wloc + ray_dir * outward_offset_m)
         else:
             projected.append(pt)
     return projected
@@ -170,16 +197,15 @@ def _build_scalp_cap(body_obj: bpy.types.Object, head_c: Vector, head_r: float) 
     for v in bm.verts:
         p = body_obj.matrix_world @ v.co
         rel = p - head_c
-        # Upper cranium + back of skull, strictly keeping forehead/face/ears exposed
         is_back_or_top = (rel.z > head_r * 0.42 and rel.y > -head_r * 0.85) or (
-            rel.y > head_r * 0.12 and rel.z > -head_r * 0.68
+            rel.y > head_r * 0.14 and rel.z > -head_r * 0.68
         )
         if not is_back_or_top or rel.length > head_r * 1.42:
             to_del.append(v)
     if to_del:
         bmesh.ops.delete(bm, geom=to_del, context="VERTS")
     for v in bm.verts:
-        v.co += v.normal * 0.0075
+        v.co += v.normal * 0.005
     mesh = bpy.data.meshes.new("_HairScalpCapMesh")
     bm.to_mesh(mesh)
     bm.free()
@@ -190,113 +216,110 @@ def _build_scalp_cap(body_obj: bpy.types.Object, head_c: Vector, head_r: float) 
     return cap
 
 
-def _add_lock_spline(curve_data: bpy.types.Curve, points: list[Vector], radii: list[float] | None = None) -> None:
-    sp = curve_data.splines.new("NURBS")
+def _add_lock_spline(curve_data: bpy.types.Curve, points: list[Vector]) -> None:
+    """Write a dense POLY spline so Geometry Nodes follows projected skull points verbatim."""
+    sp = curve_data.splines.new("POLY")
     sp.points.add(len(points) - 1)
-    sp.use_endpoint_u = True
-    sp.order_u = min(4, len(points))
     for i, pt in enumerate(points):
         sp.points[i].co = (pt.x, pt.y, pt.z, 1.0)
-        if radii is not None:
-            sp.points[i].radius = radii[i]
 
 
 def groom_hair_preset(
     body_obj: bpy.types.Object,
     arm_obj: bpy.types.Object | None = None,
     preset: str = "rogue_swept",
-    base_radius: float = 0.020,
+    base_radius: float = 0.022,
     material: bpy.types.Material | None = None,
 ) -> bpy.types.Object:
-    """Build sculpted layered miniature hair mesh projected onto body_obj and weighted to Head."""
+    """Build 360-degree sculpted miniature hair mesh projected onto body_obj and weighted to Head."""
     head_c, head_r = _head_center_and_radius(body_obj, arm_obj)
-    skull_floor_z = head_c.z - head_r * 0.25
+    skull_floor_z = head_c.z - head_r * 0.22
 
     def pt(x: float, y: float, z: float) -> Vector:
         return Vector((head_c.x + x * head_r, head_c.y + y * head_r, head_c.z + z * head_r))
 
     cd = bpy.data.curves.new("_StudioHairGuides", type="CURVE")
     cd.dimensions = "3D"
-    cd.resolution_u = 10
+    cd.resolution_u = 1
 
-    def add_projected(raw_pts: list[Vector], radii: list[float] | None = None, off: float = 0.011) -> None:
-        proj = project_curve_onto_scalp(body_obj, raw_pts, skull_floor_z, outward_offset_m=off)
-        _add_lock_spline(cd, proj, radii)
+    def add_projected(raw_pts: list[Vector], off: float = 0.011) -> None:
+        proj = project_curve_onto_scalp(body_obj, raw_pts, head_c, skull_floor_z, outward_offset_m=off)
+        _add_lock_spline(cd, proj)
 
-    # 1. Asymmetrical bangs / fringe framing brow without covering eyes
-    bang_len = 0.22 if preset == "hooded_fringe" else (0.14 if preset == "short_heroic" else 0.18)
+    # 1. Layered asymmetrical bangs / fringe framing brow & temples (7 locks)
+    bang_len = 0.22 if preset == "hooded_fringe" else (0.14 if preset == "short_heroic" else 0.19)
     for ox, tx, tz in (
-        (0.18, -0.44, bang_len),
-        (0.24, -0.18, bang_len + 0.08),
-        (0.08, -0.68, bang_len - 0.06),
-        (0.30, 0.56, bang_len),
-        (0.36, 0.78, bang_len - 0.10),
+        (0.22, -0.58, bang_len - 0.04),
+        (0.16, -0.34, bang_len + 0.04),
+        (0.26, -0.06, bang_len + 0.08),
+        (0.06, -0.74, bang_len - 0.08),
+        (0.28, 0.34, bang_len + 0.02),
+        (0.34, 0.62, bang_len - 0.04),
+        (0.42, 0.84, bang_len - 0.12),
     ):
         add_projected(
             [
-                pt(ox, -0.35, 1.05),
-                pt((ox + tx) * 0.5, -0.88, 0.80),
-                pt(tx * 0.92, -1.04, 0.48),
+                pt(ox, -0.32, 1.06),
+                pt((ox + tx) * 0.5, -0.88, 0.82),
+                pt(tx * 0.94, -1.04, 0.48),
                 pt(tx, -0.96, tz),
             ],
-            [0.95, 1.15, 0.92, 0.48],
             off=0.012,
         )
 
-    # 2. Crown & upper-back overlapping flow locks (covers top & rear dome completely)
-    for i in range(-4, 5):
-        sx = i * 0.18
-        drop_z = -0.66 if preset == "rogue_swept" else (-0.42 if preset == "short_heroic" else -0.58)
+    # 2. Full crown-to-nape overlapping ribbons (11 locks — 100% rear dome coverage!)
+    for i in range(-5, 6):
+        u = i / 5.0  # -1..+1
+        drop_z = -0.72 if preset == "rogue_swept" else (-0.44 if preset == "short_heroic" else -0.60)
+        lat = u * 0.88
         add_projected(
             [
-                pt(sx * 0.55, -0.45, 1.08),
-                pt(sx * 0.82, 0.10, 1.12),
-                pt(sx * 1.00, 0.76, 0.72),
-                pt(sx * 0.98, 1.08, 0.10),
-                pt(sx * 0.85, 0.96, drop_z + abs(i) * 0.04),
+                pt(lat * 0.45, -0.46, 1.06),
+                pt(lat * 0.72, 0.08, 1.14 - abs(u) * 0.12),
+                pt(lat * 0.92, 0.72, 0.78 - abs(u) * 0.14),
+                pt(lat * 0.96, 1.06, 0.18 - abs(u) * 0.12),
+                pt(lat * 0.88, 1.04, -0.28 + abs(u) * 0.04),
+                pt(lat * 0.78, 0.92, drop_z + abs(u) * 0.10),
             ],
-            [0.95, 1.18, 1.16, 0.96, 0.46],
-            off=0.022,
+            off=0.012,
         )
 
-    # 3. Layered side locks framing temples & ears
+    # 3. Layered side locks framing temples & ears (6 locks)
     for side in (-1.0, 1.0):
-        for j, (y_off, z_drop) in enumerate(((-0.24, -0.30), (0.04, -0.44), (0.32, -0.52))):
+        for j, (y_off, z_drop) in enumerate(((-0.22, -0.34), (0.06, -0.48), (0.34, -0.58))):
             add_projected(
                 [
-                    pt(side * (0.58 + j * 0.05), y_off * 0.4, 0.84 - j * 0.08),
-                    pt(side * 0.96, y_off + 0.12, 0.42 - j * 0.06),
-                    pt(side * 1.02, y_off + 0.24, -0.06 - j * 0.08),
-                    pt(side * 0.92, y_off + 0.30, z_drop),
+                    pt(side * (0.56 + j * 0.05), y_off * 0.35, 0.84 - j * 0.08),
+                    pt(side * 0.96, y_off + 0.10, 0.42 - j * 0.06),
+                    pt(side * 1.04, y_off + 0.24, -0.06 - j * 0.08),
+                    pt(side * 0.92, y_off + 0.32, z_drop),
                 ],
-                [0.95, 1.10, 0.90, 0.42],
-                off=0.018,
+                off=0.012,
             )
 
-    # 4. Lower nape filler locks so rear silhouette is lush & layered from every angle
+    # 4. Lush lower nape filler locks (7 locks)
     for i in range(-3, 4):
-        ox = i * 0.21
+        ox = i * 0.22
         add_projected(
             [
-                pt(ox * 0.72, 0.56, 0.46),
-                pt(ox * 0.90, 0.98, 0.06),
-                pt(ox * 0.86, 0.96, -0.42 + abs(i) * 0.05),
-                pt(ox * 0.76, 0.82, -0.78 + abs(i) * 0.07),
+                pt(ox * 0.68, 0.60, 0.48),
+                pt(ox * 0.88, 1.00, 0.08),
+                pt(ox * 0.86, 0.98, -0.38 + abs(i) * 0.04),
+                pt(ox * 0.74, 0.84, -0.78 + abs(i) * 0.06),
             ],
-            [0.95, 1.12, 0.88, 0.42],
-            off=0.024,
+            off=0.013,
         )
 
     guides = bpy.data.objects.new("_StudioHairGuides", cd)
     bpy.context.scene.collection.objects.link(guides)
 
-    profile = create_fluted_profile_curve(name="_StudioHairProfile", ridge_count=6, ridge_depth=0.28, flattening=0.62)
+    profile = create_fluted_profile_curve(name="_StudioHairProfile", ridge_count=6, ridge_depth=0.30, flattening=0.60)
     ng = build_studio_hair_clumps_nodegroup(
         name="StudioHairClumps",
         profile_obj=profile,
         base_radius=base_radius,
-        tip_taper=1.16,
-        twist_radians=0.40,
+        tip_taper=1.15,
+        twist_radians=0.38,
         resample_count=16,
     )
     mod = guides.modifiers.new("HairClumps", "NODES")
@@ -310,15 +333,12 @@ def groom_hair_preset(
     bpy.context.scene.collection.objects.link(hair_obj)
 
     scalp_cap = _build_scalp_cap(body_obj, head_c, head_r)
-
-    # Join scalp cap + fluted locks into one clean 'Hair' mesh
     bpy.ops.object.select_all(action="DESELECT")
     hair_obj.select_set(True)
     scalp_cap.select_set(True)
     bpy.context.view_layer.objects.active = hair_obj
     bpy.ops.object.join()
 
-    # Clean up temporary curve & profile helpers
     bpy.data.objects.remove(guides, do_unlink=True)
     bpy.data.curves.remove(cd, do_unlink=True)
     p_data = profile.data
@@ -338,12 +358,10 @@ def groom_hair_preset(
     hair_obj.data.materials.clear()
     hair_obj.data.materials.append(material)
 
-    # Bind 100% rigidly to Head bone via Armature modifier (consistent with v2 rig)
     if arm_obj is not None and "Head" in arm_obj.data.bones:
         hair_obj.parent = arm_obj
         vg = hair_obj.vertex_groups.new(name="Head")
-        all_idx = [v.index for v in hair_obj.data.vertices]
-        vg.add(all_idx, 1.0, "REPLACE")
+        vg.add([v.index for v in hair_obj.data.vertices], 1.0, "REPLACE")
         amod = hair_obj.modifiers.new("Armature", "ARMATURE")
         amod.object = arm_obj
 
