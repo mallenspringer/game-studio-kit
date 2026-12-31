@@ -248,7 +248,8 @@ def groom_hair_preset(
         _add_lock_spline(cd, proj)
 
     is_hooded = preset == "hooded_fringe"
-    rear_off = 0.0035 if is_hooded else 0.012
+    rear_off = 0.002 if is_hooded else 0.012
+    z_fit = 0.94 if is_hooded else 1.0
 
     # 1. Layered asymmetrical bangs / fringe framing brow & temples (7 locks)
     bang_len = 0.24 if is_hooded else (0.14 if preset == "short_heroic" else 0.19)
@@ -278,12 +279,12 @@ def groom_hair_preset(
         lat = u * (0.80 if is_hooded else 0.88)
         add_projected(
             [
-                pt(lat * 0.45, -0.44, 0.98 if is_hooded else 1.06),
-                pt(lat * 0.70, 0.08, (0.98 if is_hooded else 1.14) - abs(u) * 0.12),
-                pt(lat * 0.86, 0.66 if is_hooded else 0.72, 0.70 - abs(u) * 0.14),
-                pt(lat * 0.90, 0.94 if is_hooded else 1.06, 0.16 - abs(u) * 0.12),
-                pt(lat * 0.84, 0.92 if is_hooded else 1.04, -0.26 + abs(u) * 0.04),
-                pt(lat * 0.74, 0.84 if is_hooded else 0.92, drop_z + abs(u) * 0.10),
+                pt(lat * 0.45, -0.44, (0.98 if is_hooded else 1.06) * z_fit),
+                pt(lat * 0.70, 0.08, ((0.98 if is_hooded else 1.14) - abs(u) * 0.12) * z_fit),
+                pt(lat * 0.86, 0.66 if is_hooded else 0.72, (0.70 - abs(u) * 0.14) * z_fit),
+                pt(lat * 0.90, 0.94 if is_hooded else 1.06, (0.16 - abs(u) * 0.12) * z_fit),
+                pt(lat * 0.84, 0.92 if is_hooded else 1.04, (-0.26 + abs(u) * 0.04) * z_fit),
+                pt(lat * 0.74, 0.84 if is_hooded else 0.92, (drop_z + abs(u) * 0.10) * z_fit),
             ],
             off=rear_off,
         )
@@ -321,10 +322,10 @@ def groom_hair_preset(
         ox = i * 0.20 if is_hooded else i * 0.22
         add_projected(
             [
-                pt(ox * 0.64, 0.56 if is_hooded else 0.60, 0.42 if is_hooded else 0.48),
-                pt(ox * 0.82, 0.90 if is_hooded else 1.00, 0.04 if is_hooded else 0.08),
-                pt(ox * 0.80, 0.88 if is_hooded else 0.98, -0.32 + abs(i) * 0.04),
-                pt(ox * 0.70, 0.78 if is_hooded else 0.84, (-0.54 if is_hooded else -0.78) + abs(i) * 0.06),
+                pt(ox * 0.64, 0.56 if is_hooded else 0.60, (0.42 if is_hooded else 0.48) * z_fit),
+                pt(ox * 0.82, 0.90 if is_hooded else 1.00, (0.04 if is_hooded else 0.08) * z_fit),
+                pt(ox * 0.80, 0.88 if is_hooded else 0.98, (-0.32 + abs(i) * 0.04) * z_fit),
+                pt(ox * 0.70, 0.78 if is_hooded else 0.84, ((-0.54 if is_hooded else -0.78) + abs(i) * 0.06) * z_fit),
             ],
             off=rear_off,
         )
@@ -336,7 +337,7 @@ def groom_hair_preset(
     ng = build_studio_hair_clumps_nodegroup(
         name="StudioHairClumps",
         profile_obj=profile,
-        base_radius=base_radius,
+        base_radius=base_radius * (0.78 if is_hooded else 1.0),
         tip_taper=1.15,
         twist_radians=0.38,
         resample_count=16,

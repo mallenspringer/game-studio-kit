@@ -210,33 +210,76 @@ def remove_covered_body_faces(body_obj: bpy.types.Object) -> int:
 
 def build_tunic_jerkin(body_obj: bpy.types.Object, arm_obj: bpy.types.Object | None = None, name: str = "Armor_Tunic") -> bpy.types.Object:
     def pred(p: Vector) -> bool:
-        # Full sleeves extending down past elbows + longer heroic rogue skirt hem (z=0.64)
-        return 0.635 <= p.z <= 1.298 and abs(p.x) <= 0.365
+        # Full sleeves extending down past elbows; torso stops at z=0.785 (above crotch split)
+        return 0.780 <= p.z <= 1.298 and abs(p.x) <= 0.365
 
     def sculpt(p: Vector, n: Vector) -> Vector:
-        pleat = 0.0
-        if p.z < 0.88 and abs(p.x) < 0.22:
-            t = (0.88 - p.z) / 0.24
-            pleat = math.sin(math.atan2(p.x, p.y) * 9.0) * 0.0065 * t + t * 0.015
         seam = 0.0028 * math.exp(-((abs(p.x) - 0.085) / 0.014) ** 2)
-        return p + n * (pleat + seam)
+        return p + n * seam
 
     bisects = [
-        (Vector((0.0, 0.0, 0.64)), Vector((0.0, 0.0, 1.0)), False, True),
+        (Vector((0.0, 0.0, 0.785)), Vector((0.0, 0.0, 1.0)), False, True),
         (Vector((0.0, 0.0, 1.295)), Vector((0.0, 0.0, 1.0)), True, False),
     ]
-    return extract_conformal_shell(
+    tunic_obj = extract_conformal_shell(
         body_obj,
         name,
         pred,
         offset_m=0.009,
-        thickness_m=0.0045,
+        thickness_m=0.0,
         sculpt_fn=sculpt,
         smooth_iters=4,
         material=_make_mat("StudioTunicMat", (0.28, 0.26, 0.24, 1.0), 0.54),
-        arm_obj=arm_obj,
+        arm_obj=None,
         bisect_planes=bisects,
     )
+
+    # Append a clean flared elliptical medieval tunic skirt lofting waist (z=0.815) -> mid-thigh (z=0.615)
+    bm = bmesh.new()
+    bm.from_mesh(tunic_obj.data)
+    sk_cols = 32
+    sk_rows = 7
+    sk_grid: list[list[bmesh.types.BMVert]] = []
+    for r in range(sk_rows + 1):
+        tv = r / sk_rows
+        rx = 0.148 + tv * (0.195 - 0.148)
+        ry = 0.112 + tv * (0.155 - 0.112)
+        base_z = 0.815 - tv * (0.815 - 0.615)
+        row_v = []
+        for c in range(sk_cols):
+            a = (c / sk_cols) * math.tau
+            x = math.sin(a) * rx
+            y = -math.cos(a) * ry - 0.004
+            pleat = math.sin(a * 10.0) * 0.0055 * tv
+            # Small front-center V-notch slit
+            z = base_z
+            if y < 0.0 and abs(x) < 0.035 and tv > 0.35:
+                slit_t = (1.0 - abs(x) / 0.035) * ((tv - 0.35) / 0.65)
+                z += 0.068 * slit_t
+            nx = math.sin(a)
+            ny = -math.cos(a)
+            row_v.append(bm.verts.new(Vector((x + nx * pleat, y + ny * pleat, z))))
+        sk_grid.append(row_v)
+    for r in range(sk_rows):
+        for c in range(sk_cols):
+            cn = (c + 1) % sk_cols
+            bm.faces.new((sk_grid[r][c], sk_grid[r][cn], sk_grid[r + 1][cn], sk_grid[r + 1][c]))
+    bm.normal_update()
+    bm.to_mesh(tunic_obj.data)
+    bm.free()
+    for p in tunic_obj.data.polygons:
+        p.use_smooth = True
+
+    sol = tunic_obj.modifiers.new("Solidify", "SOLIDIFY")
+    sol.thickness = 0.0045
+    sol.offset = 1.0
+    bpy.ops.object.select_all(action="DESELECT")
+    tunic_obj.select_set(True)
+    bpy.context.view_layer.objects.active = tunic_obj
+    bpy.ops.object.modifier_apply(modifier=sol.name)
+
+    transfer_body_weights(tunic_obj, body_obj, arm_obj)
+    return tunic_obj
 
 
 def build_trousers(body_obj: bpy.types.Object, arm_obj: bpy.types.Object | None = None) -> bpy.types.Object:
@@ -485,9 +528,10 @@ def build_belt_and_pouches(
     front_pts, front_nrms = [], []
     for k in range(12):
         t = k / 11.0
-        px = -0.105 + t * 0.225
-        pz = 1.245 - t * (1.245 - belt_z)
-        wp, wn = _proj_torso(px, -0.28, pz, off=0.017)
+        px = -0.118 + t * (0.120 - (-0.118))
+        pz = 1.215 - t * (1.215 - belt_z)
+        off = 0.013 if k == 0 else 0.017
+        wp, wn = _proj_torso(px, -0.28, pz, off=off)
         front_pts.append(wp)
         front_nrms.append(wn)
     _add_flat_strap_strip(bm, front_pts, front_nrms, width=0.036, thickness=0.007)
@@ -495,9 +539,10 @@ def build_belt_and_pouches(
     back_pts, back_nrms = [], []
     for k in range(12):
         t = k / 11.0
-        px = -0.105 + t * 0.225
-        pz = 1.245 - t * (1.245 - belt_z)
-        wp, wn = _proj_torso(px, 0.28, pz, off=0.017)
+        px = -0.118 + t * (0.120 - (-0.118))
+        pz = 1.215 - t * (1.215 - belt_z)
+        off = 0.013 if k == 0 else 0.017
+        wp, wn = _proj_torso(px, 0.28, pz, off=off)
         back_pts.append(wp)
         back_nrms.append(wn)
     _add_flat_strap_strip(bm, back_pts, back_nrms, width=0.036, thickness=0.007)
@@ -613,14 +658,13 @@ def build_hood_cowl(
         # Taper cross-section smoothly into a pointed medieval hood tail behind the head
         tail_t = max(0.0, (v - 0.55) / 0.45)
         open_scale = 1.0 - (tail_t ** 1.35) * 0.90
-        arch_rx = (head_r + 0.046) * open_scale + 0.006
-        arch_rz = (head_r + 0.056) * (1.0 - tail_t * 0.78)
+        arch_rx = (head_r + 0.032) * open_scale + 0.006
+        arch_rz = (head_r + 0.044) * (1.0 - tail_t * 0.78)
         center_y = head_c.y - 0.092 + v * 0.305
         center_z = head_c.z - 0.002 + math.sin(v * math.pi * 0.72) * 0.026 - (tail_t ** 1.6) * 0.140
         for c in range(cols + 1):
             u = (c / cols) * 2.0 - 1.0  # -1..+1
-            # Sweep angle across arch: +/- 112 deg at front opening, narrowing slightly in back
-            max_ang = math.radians(112.0 - tail_t * 20.0)
+            max_ang = math.radians(104.0 - tail_t * 18.0)
             ang = u * max_ang
             x = math.sin(ang) * arch_rx
             z = center_z + math.cos(ang) * arch_rz
@@ -637,10 +681,10 @@ def build_hood_cowl(
                 x += math.sin(ang) * roll
                 z += math.cos(ang) * roll
 
-            # Tuck lower cheek edges smoothly down toward collar/shoulders
+            # Tuck lower cheek edges gently inward to frame face like a real medieval rogue hood
             if abs(u) > 0.72 and v < 0.65:
                 flare_t = (abs(u) - 0.72) / 0.28
-                x += math.copysign(0.018 * flare_t, u)
+                x *= (1.0 - 0.14 * flare_t)
                 z -= 0.068 * flare_t
                 y += 0.014 * flare_t
 
@@ -649,10 +693,10 @@ def build_hood_cowl(
             x += math.sin(ang) * fold
             z += math.cos(ang) * fold * 0.85
 
-            # Guarantee generous clearance over skull & hair so ZERO hair pokes out
-            if v < 0.80:
+            # Guarantee clearance over rear/crown so ZERO hair pokes out
+            if 0.18 <= v < 0.80:
                 rel = Vector((x, y, z)) - head_c
-                min_clear = head_r + 0.042
+                min_clear = head_r + 0.032
                 if rel.length < min_clear and rel.length > 1e-4:
                     pushed = head_c + rel.normalized() * min_clear
                     x, y, z = pushed.x, pushed.y, pushed.z
@@ -666,32 +710,6 @@ def build_hood_cowl(
         for c in range(cols):
             bm.faces.new((grid[r][c], grid[r][c + 1], grid[r + 1][c + 1], grid[r + 1][c]))
 
-    # Smooth elliptical shoulder mantle draping cleanly over collarbone/shoulders (zero chin pinch)
-    m_cols = 32
-    m_rows = 5
-    m_grid = []
-    mantle_top_z = head_c.z - head_r * 1.24
-    for r in range(m_rows + 1):
-        tv = r / m_rows
-        mz = mantle_top_z - tv * 0.088
-        m_rx = (head_r - 0.010) + tv * 0.105
-        m_ry = (head_r - 0.016) + tv * 0.064
-        row_m = []
-        for c in range(m_cols):
-            a = (c / m_cols) * math.tau
-            sx = math.sin(a) * m_rx
-            sy = head_c.y + math.cos(a) * m_ry + 0.010
-            fold = math.sin(a * 6.0) * 0.003 * tv
-            sz = mz - (abs(math.cos(a)) * 0.020 * tv)
-            row_m.append(bm.verts.new(Vector((sx, sy + fold, sz))))
-            vert_v.append(0.0)
-            vert_z.append(sz)
-        m_grid.append(row_m)
-    for r in range(m_rows):
-        for c in range(m_cols):
-            cn = (c + 1) % m_cols
-            bm.faces.new((m_grid[r][c], m_grid[r][cn], m_grid[r + 1][cn], m_grid[r + 1][c]))
-
     bm.normal_update()
     mesh = bpy.data.meshes.new(f"{name}Mesh")
     bm.to_mesh(mesh)
@@ -702,16 +720,46 @@ def build_hood_cowl(
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.scene.collection.objects.link(obj)
 
+    # Extract true conformal shoulder capelet directly from body_obj (replaces conical funnel)
+    def capelet_pred(p: Vector) -> bool:
+        return 1.175 <= p.z <= 1.298 and abs(p.x) <= 0.215
+
+    def capelet_sculpt(p: Vector, n: Vector) -> Vector:
+        fold = math.sin(math.atan2(p.x, p.y) * 8.0 + p.z * 20.0) * 0.0032
+        return p + n * fold
+
+    capelet = extract_conformal_shell(
+        body_obj,
+        f"_{name}_Capelet",
+        capelet_pred,
+        offset_m=0.015,
+        thickness_m=0.0,
+        sculpt_fn=capelet_sculpt,
+        smooth_iters=4,
+        material=None,
+        arm_obj=None,
+        bisect_planes=[
+            (Vector((0.0, 0.0, 1.18)), Vector((0.0, 0.0, 1.0)), False, True),
+            (Vector((0.0, 0.0, 1.295)), Vector((0.0, 0.0, 1.0)), True, False),
+        ],
+    )
+
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    capelet.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.join()
+
     sm = obj.modifiers.new("SmoothHood", "SMOOTH")
-    sm.factor = 0.50
-    sm.iterations = 4
+    sm.factor = 0.45
+    sm.iterations = 3
     bpy.ops.object.select_all(action="DESELECT")
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.modifier_apply(modifier=sm.name)
 
     sol = obj.modifiers.new("Solidify", "SOLIDIFY")
-    sol.thickness = 0.007
+    sol.thickness = 0.0065
     sol.offset = 1.0
     bpy.ops.object.select_all(action="DESELECT")
     obj.select_set(True)
@@ -723,8 +771,8 @@ def build_hood_cowl(
     if arm_obj is not None and "Head" in arm_obj.data.bones:
         vg_head = obj.vertex_groups.new(name="Head")
         vg_chest = obj.vertex_groups.new(name="UpperChest")
-        z_low = head_c.z - head_r * 1.45
-        z_high = head_c.z - head_r * 0.55
+        z_low = 1.27
+        z_high = 1.32
         for vi, v in enumerate(obj.data.vertices):
             wz = v.co.z
             if wz >= z_high:
