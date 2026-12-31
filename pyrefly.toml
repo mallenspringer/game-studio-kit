@@ -2,6 +2,7 @@ search-path = [
     "libraries/blender/studio-miniature-sculpt/src",
     "plugins/studio-blender-mcp/server",
     "plugins/studio-blender-mcp/blender_addon",
+    "assets/character_kit/rd_spikes",
 ]
 
 ignore-missing-imports = [
