@@ -1005,3 +1005,228 @@ def build_round_shield_meshes(
         p.use_smooth = True
 
     return mesh_body, mesh_rim
+
+
+def build_plumed_armet_helm(
+    body_obj: bpy.types.Object,
+    arm_obj: bpy.types.Object | None = None,
+    name_helm: str = "Headgear_Helm",
+    name_plume: str = "Cloak_Plume",
+) -> tuple[bpy.types.Object, bpy.types.Object]:
+    """Closed medieval armet/great-helm with pointed visor, eye slit, breather ribs & sweeping plume."""
+    sk = _skull_metrics(body_obj, arm_obj)
+    hc: Vector = sk["center"]  # type: ignore[assignment]
+    rx = max(0.080, float(sk["rx"]))
+    ry = max(0.092, float(sk["ry"]))
+    rz = max(0.100, float(sk["rz"]))
+    neck_z = float(sk["neck_z"])
+    eye_z = float(sk["eye_z"])
+    chin_z = float(sk["chin_z"])
+
+    skull_bvh = _build_region_bvh(body_obj, z_min=neck_z + 0.01, z_max=hc.z + rz + 0.06, abs_x_max=0.12)
+
+    h_rx = rx + 0.025
+    h_ry = ry + 0.028
+    h_rz = rz * 0.98 + 0.026
+    bot_z = chin_z - 0.004
+    top_z = hc.z + h_rz + 0.008
+
+    bm = bmesh.new()
+    rows, cols = 14, 32
+    rings: list[list[bmesh.types.BMVert]] = []
+    for r in range(rows + 1):
+        v = r / rows  # 0=collar/chin .. 1=crown
+        # Smooth dome rounding toward top
+        dome_t = max(0.0, (v - 0.42) / 0.58)
+        lat = dome_t * math.pi * 0.49
+        cl, sl = math.cos(lat), math.sin(lat)
+        z = bot_z + (top_z - bot_z) * (v if v <= 0.42 else 0.42 + sl * 0.58)
+        ring: list[bmesh.types.BMVert] = []
+        for c in range(cols):
+            ang = (c / cols) * math.tau
+            ca, sa = math.cos(ang), math.sin(ang)
+
+            # Pointed visor prow in front (-Y) around eye-to-chin level
+            prow = 0.0
+            if sa < -0.15 and v < 0.68:
+                front_t = (-sa - 0.15) / 0.85
+                v_env = math.sin(min(1.0, v / 0.68) * math.pi)
+                prow = 0.032 * (front_t ** 1.6) * v_env
+
+            # Subtle recessed horizontal eye slit band around eye_z
+            slit_recess = 0.0
+            if sa < -0.35 and abs(z - eye_z) < 0.013:
+                slit_recess = -0.008 * ((-sa - 0.35) / 0.65)
+
+            # Central crown comb ridge
+            crest = max(0.0, 1.0 - abs(ca) / 0.14) * (0.016 * math.sin(max(0.0, v - 0.25) / 0.75 * math.pi))
+
+            # Keep bottom collar rim open enough to clear neck/jaw during forward run lean
+            tuck = 1.00 if r == 0 else (1.02 if r == 1 else 1.0)
+
+            pt = Vector((
+                hc.x + ca * cl * h_rx * tuck,
+                hc.y + sa * cl * (h_ry * tuck + prow + slit_recess),
+                z + crest,
+            ))
+
+            if skull_bvh is not None:
+                d_out = pt - hc
+                if d_out.length > 1e-4:
+                    d_out.normalize()
+                    hl, _, _, _ = skull_bvh.ray_cast(hc + d_out * 0.28, -d_out, 0.28)
+                    if hl is not None:
+                        min_r = (hl - hc).length + 0.028 + max(0.0, prow * 0.5) + crest * 0.5
+                        if (pt - hc).length < min_r:
+                            pt = hc + d_out * min_r
+            ring.append(bm.verts.new(pt))
+        rings.append(ring)
+
+    for r in range(rows):
+        for c in range(cols):
+            cn = (c + 1) % cols
+            bm.faces.new((rings[r][c], rings[r][cn], rings[r + 1][cn], rings[r + 1][c]))
+    apex = bm.verts.new(Vector((hc.x, hc.y, top_z + 0.018)))
+    for c in range(cols):
+        cn = (c + 1) % cols
+        bm.faces.new((rings[-1][c], rings[-1][cn], apex))
+
+    # 4 vertical raised breather ribs on lower front visor
+    for ox in (-0.036, -0.014, 0.014, 0.036):
+        ry_rib = hc.y - h_ry - 0.020 + abs(ox) * 0.25
+        rz_rib = (eye_z + bot_z) * 0.5
+        _add_beveled_box(bm, Vector((hc.x + ox, ry_rib, rz_rib)), (0.008, 0.012, max(0.032, eye_z - bot_z - 0.022)), bevel=0.002)
+
+    # Welded crown plume socket
+    sock_p = Vector((hc.x, hc.y + 0.010, top_z + 0.016))
+    bmesh.ops.create_cone(
+        bm, cap_ends=True, cap_tris=False, segments=12,
+        radius1=0.022, radius2=0.016, depth=0.028,
+        matrix=Matrix.Translation(sock_p),
+    )
+
+    bm.normal_update()
+    helm_mesh = bpy.data.meshes.new(f"{name_helm}Mesh")
+    bm.to_mesh(helm_mesh)
+    bm.free()
+    for p in helm_mesh.polygons:
+        p.use_smooth = True
+    helm_obj = bpy.data.objects.new(name_helm, helm_mesh)
+    bpy.context.scene.collection.objects.link(helm_obj)
+    _apply_subsurf_solidify(helm_obj, sub_levels=1, thickness=0.005, offset=1.0)
+    helm_obj.data.materials.append(_make_armor_mat("StudioSteelPlateMat", (0.62, 0.66, 0.72, 1.0), roughness=0.24, metallic=0.88))
+
+    # Sculpted sweeping plume (5 layered tapered curved ribbons emerging from top crest socket)
+    bm_p = bmesh.new()
+    for i, (ox, lift, tail_drop, spread_x) in enumerate((
+        (0.000, 0.115, 0.020, 0.000),
+        (-0.014, 0.098, 0.050, -0.026),
+        (0.014, 0.098, 0.050, 0.026),
+        (-0.022, 0.078, 0.088, -0.044),
+        (0.022, 0.078, 0.088, 0.044),
+    )):
+        ctrl = [
+            sock_p + Vector((ox * 0.4, -0.004, -0.004)),
+            sock_p + Vector((ox * 0.8, 0.036, lift * 0.82)),
+            sock_p + Vector((spread_x * 0.8, 0.115, lift)),
+            sock_p + Vector((spread_x * 1.1, 0.205, lift * 0.35 - tail_drop * 0.3)),
+            sock_p + Vector((spread_x * 1.2, 0.255, -tail_drop)),
+        ]
+        spine = _catmull_rom(ctrl, samples=16)
+        n = len(spine)
+        radii = [max(0.004, 0.024 * math.sin((k / (n - 1)) * math.pi * 0.88 + 0.18) * (1.0 - 0.65 * (k / (n - 1)))) for k in range(n)]
+        _sweep_tapered_tube(bm_p, spine, radii, segs=8, cap_base=True, cap_tip=True)
+
+    bm_p.normal_update()
+    plume_mesh = bpy.data.meshes.new(f"{name_plume}Mesh")
+    bm_p.to_mesh(plume_mesh)
+    bm_p.free()
+    for p in plume_mesh.polygons:
+        p.use_smooth = True
+    plume_obj = bpy.data.objects.new(name_plume, plume_mesh)
+    bpy.context.scene.collection.objects.link(plume_obj)
+    plume_obj.data.materials.append(_make_armor_mat("StudioPlumeMat", (0.92, 0.92, 0.95, 1.0), roughness=0.58, metallic=0.0))
+
+    if arm_obj is not None and "Head" in arm_obj.data.bones:
+        for obj in (helm_obj, plume_obj):
+            obj.vertex_groups.clear()
+            vg = obj.vertex_groups.new(name="Head")
+            vg.add([v.index for v in obj.data.vertices], 1.0, "REPLACE")
+            obj.parent = arm_obj
+            amod = obj.modifiers.new("Armature", "ARMATURE")
+            amod.object = arm_obj
+    return helm_obj, plume_obj
+
+
+def build_kite_shield_meshes(
+    name_body: str = "LeftShield_KiteMesh",
+    name_rim: str = "LeftShieldRim_TrimMesh",
+) -> tuple[bpy.types.Mesh, bpy.types.Mesh]:
+    """Curved medieval kite/heater shield aligned with WeaponSocket.L (+X out, +Y up, Z width)."""
+    bm_body = bmesh.new()
+    bm_rim = bmesh.new()
+
+    offset = Vector((0.042, 0.065, 0.0))
+    # Outline in (Y, Z) plane — arched broad top tapering to pointed lower tip
+    profile = [
+        (0.205, 0.000),
+        (0.200, 0.088),
+        (0.175, 0.160),
+        (0.065, 0.162),
+        (-0.065, 0.128),
+        (-0.180, 0.068),
+        (-0.270, 0.000),
+        (-0.180, -0.068),
+        (-0.065, -0.128),
+        (0.065, -0.162),
+        (0.175, -0.160),
+        (0.200, -0.088),
+    ]
+    n = len(profile)
+
+    def _curve_x(z_val: float) -> float:
+        return -0.024 * ((z_val / 0.165) ** 2)
+
+    front_ring = [bm_body.verts.new(offset + Vector((0.020 + _curve_x(pz), py, pz))) for py, pz in profile]
+    back_ring = [bm_body.verts.new(offset + Vector((-0.006 + _curve_x(pz), py, pz))) for py, pz in profile]
+    cf = bm_body.verts.new(offset + Vector((0.032, 0.010, 0.0)))
+    cb = bm_body.verts.new(offset + Vector((-0.002, 0.010, 0.0)))
+    for i in range(n):
+        inext = (i + 1) % n
+        bm_body.faces.new((cf, front_ring[i], front_ring[inext]))
+        bm_body.faces.new((cb, back_ring[inext], back_ring[i]))
+        bm_body.faces.new((front_ring[i], back_ring[i], back_ring[inext], front_ring[inext]))
+
+    # Rear grip handle & forearm strap anchored cleanly to back of shield
+    _add_beveled_box(bm_body, Vector((0.014, 0.0, 0.0)), (0.044, 0.032, 0.024), bevel=0.004)
+    _add_beveled_box(bm_body, Vector((0.026, 0.095, 0.0)), (0.018, 0.028, 0.140), bevel=0.003)
+
+    # Raised border rim loop along profile perimeter
+    rim_pts = [offset + Vector((0.020 + _curve_x(pz), py, pz)) for py, pz in profile]
+    rim_pts.append(rim_pts[0].copy())
+    _sweep_tapered_tube(bm_rim, rim_pts, [0.013] * len(rim_pts), segs=6, cap_base=False, cap_tip=False)
+
+    # Perimeter rivets
+    for py, pz in profile:
+        rp = offset + Vector((0.028 + _curve_x(pz), py * 0.90, pz * 0.90))
+        bmesh.ops.create_uvsphere(bm_rim, u_segments=6, v_segments=5, radius=0.006, matrix=Matrix.Translation(rp))
+
+    # Embossed central heraldic cross emblem
+    _add_beveled_box(bm_rim, offset + Vector((0.030, 0.010, 0.0)), (0.012, 0.250, 0.024), bevel=0.002)
+    _add_beveled_box(bm_rim, offset + Vector((0.030, 0.075, 0.0)), (0.012, 0.024, 0.160), bevel=0.002)
+
+    bm_body.normal_update()
+    mesh_body = bpy.data.meshes.new(name_body)
+    bm_body.to_mesh(mesh_body)
+    bm_body.free()
+    for p in mesh_body.polygons:
+        p.use_smooth = False
+
+    bm_rim.normal_update()
+    mesh_rim = bpy.data.meshes.new(name_rim)
+    bm_rim.to_mesh(mesh_rim)
+    bm_rim.free()
+    for p in mesh_rim.polygons:
+        p.use_smooth = True
+
+    return mesh_body, mesh_rim
