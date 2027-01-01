@@ -117,14 +117,30 @@ def build_studio_hair_clumps_nodegroup(
 
 
 def _head_center_and_radius(body_obj: bpy.types.Object, arm_obj: bpy.types.Object | None) -> tuple[Vector, float]:
+    """Measure true skull center and radius from cranial vertices (excludes outer ears)."""
+    neck_z = arm_obj.data.bones["Neck"].head_local.z if (arm_obj and "Neck" in arm_obj.data.bones) else 1.29
+    mw = body_obj.matrix_world
+    skull_pts = [
+        mw @ v.co for v in body_obj.data.vertices
+        if (mw @ v.co).z >= neck_z + 0.02 and abs((mw @ v.co).x) <= 0.105
+    ]
+    if len(skull_pts) >= 40:
+        cx = (min(p.x for p in skull_pts) + max(p.x for p in skull_pts)) * 0.5
+        cy = (min(p.y for p in skull_pts) + max(p.y for p in skull_pts)) * 0.5
+        zmin = min(p.z for p in skull_pts)
+        zmax = max(p.z for p in skull_pts)
+        cz = (zmin + zmax) * 0.5 + 0.008
+        rx = (max(p.x for p in skull_pts) - min(p.x for p in skull_pts)) * 0.5
+        ry = (max(p.y for p in skull_pts) - min(p.y for p in skull_pts)) * 0.5
+        return Vector((cx, cy, cz)), max(0.088, (rx + ry) * 0.52)
     if arm_obj is not None and "Head" in arm_obj.data.bones:
         hb = arm_obj.data.bones["Head"]
         hc = arm_obj.matrix_world @ ((hb.head_local + hb.tail_local) * 0.5)
         h_len = (hb.tail_local - hb.head_local).length
-        return Vector((hc.x, hc.y + 0.008, hc.z + h_len * 0.05)), max(0.088, h_len * 0.54)
+        return Vector((hc.x, hc.y, hc.z + h_len * 0.05)), max(0.088, h_len * 0.54)
     zs = [v.co.z for v in body_obj.data.vertices]
     zmax = max(zs) if zs else 1.52
-    return Vector((0.0, 0.008, zmax - 0.115)), 0.095
+    return Vector((0.0, -0.048, zmax - 0.105)), 0.095
 
 
 def _catmull_rom_resample(points: list[Vector], samples: int = 14) -> list[Vector]:
@@ -191,22 +207,28 @@ def project_curve_onto_scalp(
 
 
 def _build_scalp_cap(body_obj: bpy.types.Object, head_c: Vector, head_r: float) -> bpy.types.Object:
-    """Create a tight sculpted scalp cap around the upper/back cranium so zero skin gaps show."""
+    """Create a tight sculpted scalp cap covering crown, back skull, forehead hairline & temples."""
+    eye_pos = body_obj.get("eye_left_pos")
+    eye_z = float(eye_pos[2]) if eye_pos is not None else (head_c.z - head_r * 0.10)
     bm = bmesh.new()
     bm.from_mesh(body_obj.data)
+    mw = body_obj.matrix_world
     to_del = []
     for v in bm.verts:
-        p = body_obj.matrix_world @ v.co
+        p = mw @ v.co
         rel = p - head_c
-        is_back_or_top = (rel.z > head_r * 0.36 and rel.y > -head_r * 0.85) or (
-            rel.y > head_r * 0.08 and rel.z > -head_r * 0.85
-        )
-        if not is_back_or_top or rel.length > head_r * 1.45:
+        # Upper cranium + forehead hairline down to eye_z + 0.040
+        in_crown = (p.z >= eye_z + 0.040) and (abs(rel.x) <= head_r * 1.15)
+        # Rear skull coverage down to nape
+        in_back = (rel.y > -head_r * 0.05) and (rel.z > -head_r * 0.88) and (abs(rel.x) <= head_r * 1.15)
+        # Temple hairline framing sides of brow cleanly (excludes ears)
+        in_temple = (abs(rel.x) >= head_r * 0.60) and (abs(rel.x) <= head_r * 1.05) and (p.z >= eye_z - 0.010) and (rel.y > -head_r * 0.58)
+        if not (in_crown or in_back or in_temple) or rel.length > head_r * 1.55:
             to_del.append(v)
     if to_del:
         bmesh.ops.delete(bm, geom=to_del, context="VERTS")
     for v in bm.verts:
-        v.co += v.normal * 0.0045
+        v.co += v.normal * 0.0042
     mesh = bpy.data.meshes.new("_HairScalpCapMesh")
     bm.to_mesh(mesh)
     bm.free()
@@ -248,29 +270,51 @@ def groom_hair_preset(
         _add_lock_spline(cd, proj)
 
     is_hooded = preset == "hooded_fringe"
-    rear_off = 0.002 if is_hooded else 0.012
+    rear_off = 0.0015 if is_hooded else 0.012
     z_fit = 0.94 if is_hooded else 1.0
 
-    # 1. Layered asymmetrical bangs / fringe framing brow & temples (7 locks)
-    bang_len = 0.24 if is_hooded else (0.14 if preset == "short_heroic" else 0.19)
-    for ox, tx, tz in (
-        (0.22, -0.58, bang_len - 0.04),
-        (0.16, -0.34, bang_len + 0.04),
-        (0.26, -0.06, bang_len + 0.08),
-        (0.06, -0.74, bang_len - 0.08),
-        (0.28, 0.34, bang_len + 0.02),
-        (0.34, 0.62, bang_len - 0.04),
-        (0.42, 0.84, bang_len - 0.12),
-    ):
-        add_projected(
-            [
-                pt(ox, -0.32, 1.00 if is_hooded else 1.06),
-                pt((ox + tx) * 0.5, -0.86 if is_hooded else -0.88, 0.78 if is_hooded else 0.82),
-                pt(tx * 0.90 if is_hooded else tx * 0.94, -1.00 if is_hooded else -1.04, 0.46 if is_hooded else 0.48),
-                pt(tx * 0.92 if is_hooded else tx, -0.94 if is_hooded else -0.96, tz),
-            ],
-            off=0.007 if is_hooded else 0.012,
-        )
+    # 1. Layered asymmetrical bangs / fringe framing full brow width & temples
+    if is_hooded:
+        eye_pos = body_obj.get("eye_left_pos")
+        eye_z = float(eye_pos[2]) if eye_pos is not None else (head_c.z - head_r * 0.10)
+        brow_z_rel = ((eye_z + 0.022) - head_c.z) / max(1e-4, head_r)
+        # 13 overlapping swept locks spanning x = -0.92..+0.92 (parted slightly off-center at x = +0.22)
+        for i in range(13):
+            u = (i / 12.0) * 2.0 - 1.0  # -1..+1 across full forehead & temples
+            root_x = 0.18 + (u - 0.18) * 0.68
+            tip_x = u * 0.92
+            tip_z = brow_z_rel + (0.04 if abs(u) < 0.32 else (-0.08 if abs(u) > 0.72 else -0.01)) + ((i % 3) - 1) * 0.025
+            y_mid = -0.84 + abs(u) * 0.28
+            y_tip = -0.96 + abs(u) * 0.36
+            add_projected(
+                [
+                    pt(root_x * 0.78, -0.18 + abs(u) * 0.16, 0.98 - abs(u) * 0.10),
+                    pt((root_x + tip_x) * 0.5, y_mid, 0.76 - abs(u) * 0.12),
+                    pt(tip_x * 0.94, y_tip, 0.40 - abs(u) * 0.08),
+                    pt(tip_x, y_tip + 0.05, tip_z),
+                ],
+                off=0.0085,
+            )
+    else:
+        bang_len = 0.14 if preset == "short_heroic" else 0.19
+        for ox, tx, tz in (
+            (0.22, -0.58, bang_len - 0.04),
+            (0.16, -0.34, bang_len + 0.04),
+            (0.26, -0.06, bang_len + 0.08),
+            (0.06, -0.74, bang_len - 0.08),
+            (0.28, 0.34, bang_len + 0.02),
+            (0.34, 0.62, bang_len - 0.04),
+            (0.42, 0.84, bang_len - 0.12),
+        ):
+            add_projected(
+                [
+                    pt(ox, -0.32, 1.06),
+                    pt((ox + tx) * 0.5, -0.88, 0.82),
+                    pt(tx * 0.94, -1.04, 0.48),
+                    pt(tx, -0.96, tz),
+                ],
+                off=0.012,
+            )
 
     # 2. Full crown-to-nape overlapping ribbons (11 locks — 100% rear dome coverage!)
     for i in range(-5, 6):
@@ -333,11 +377,11 @@ def groom_hair_preset(
     guides = bpy.data.objects.new("_StudioHairGuides", cd)
     bpy.context.scene.collection.objects.link(guides)
 
-    profile = create_fluted_profile_curve(name="_StudioHairProfile", ridge_count=6, ridge_depth=0.30, flattening=0.60)
+    profile = create_fluted_profile_curve(name="_StudioHairProfile", ridge_count=6, ridge_depth=0.26, flattening=0.56)
     ng = build_studio_hair_clumps_nodegroup(
         name="StudioHairClumps",
         profile_obj=profile,
-        base_radius=base_radius * (0.78 if is_hooded else 1.0),
+        base_radius=0.021 if is_hooded else base_radius,
         tip_taper=1.15,
         twist_radians=0.38,
         resample_count=16,

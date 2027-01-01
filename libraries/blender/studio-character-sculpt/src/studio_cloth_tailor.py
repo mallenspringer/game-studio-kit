@@ -172,131 +172,221 @@ def _build_region_bvh(
     return BVHTree.FromPolygons(verts, polys)
 
 
+def _skull_metrics(body_obj: bpy.types.Object, arm_obj: bpy.types.Object | None) -> dict[str, float | Vector]:
+    neck_z = arm_obj.data.bones["Neck"].head_local.z if (arm_obj and "Neck" in arm_obj.data.bones) else 1.29
+    mw = body_obj.matrix_world
+    pts = [
+        mw @ v.co for v in body_obj.data.vertices
+        if (mw @ v.co).z >= neck_z + 0.02 and abs((mw @ v.co).x) <= 0.105
+    ]
+    if len(pts) >= 40:
+        xmin, xmax = min(p.x for p in pts), max(p.x for p in pts)
+        ymin, ymax = min(p.y for p in pts), max(p.y for p in pts)
+        zmin, zmax = min(p.z for p in pts), max(p.z for p in pts)
+        cx, cy, cz = (xmin + xmax) * 0.5, (ymin + ymax) * 0.5, (zmin + zmax) * 0.5
+        rx, ry, rz = (xmax - xmin) * 0.5, (ymax - ymin) * 0.5, (zmax - zmin) * 0.5
+    else:
+        cx, cy, cz, rx, ry, rz = 0.0, -0.048, 1.40, 0.088, 0.102, 0.12
+        ymin, ymax, zmax = cy - ry, cy + ry, cz + rz
+    eye_pos = body_obj.get("eye_left_pos")
+    eye_z = float(eye_pos[2]) if eye_pos is not None else (cz + 0.01)
+    chin_pts = [
+        p.z for p in pts
+        if p.y < cy - 0.045 and p.z > neck_z + 0.025 and abs(p.x - cx) < 0.055
+    ]
+    chin_z = min(chin_pts) if chin_pts else (eye_z - 0.095)
+    return {
+        "center": Vector((cx, cy, cz)),
+        "rx": rx,
+        "ry": ry,
+        "rz": rz,
+        "y_front": ymin,
+        "y_back": ymax,
+        "z_max": zmax,
+        "neck_z": neck_z,
+        "eye_z": eye_z,
+        "chin_z": chin_z,
+    }
+
+
 def sew_medieval_hood_capelet(
     body_obj: bpy.types.Object,
     arm_obj: bpy.types.Object | None = None,
     tunic_obj: bpy.types.Object | None = None,
     name: str = "Cloak_Hood",
 ) -> bpy.types.Object:
-    """Build a smooth, continuous Catmull-Clark sculpted medieval chaperon (hood + neck + capelet).
+    """Build ONE single continuous manifold medieval chaperon (capelet -> 360 neck cowl -> hood + tail).
 
-    Replaces the crumpling CLOTH sewing sim on the tight head hood with a single unbroken
-    manifold mesh projected cleanly over the head, neck, and shoulders (zero ragged edges,
-    zero cheek crumples, zero neck gap).
+    All vertices connect in a single unbroken vertex-stitched mesh so zero detached seams,
+    zero wide bonnet flares, and zero bare nape skin holes can ever appear.
     """
-    head_c, head_r = _head_metrics(body_obj, arm_obj)
-    neck_z = arm_obj.data.bones["Neck"].head_local.z if (arm_obj and "Neck" in arm_obj.data.bones) else (head_c.z - head_r * 1.35)
-    shld_z = neck_z - 0.105
+    m = _skull_metrics(body_obj, arm_obj)
+    hc: Vector = m["center"]  # type: ignore[assignment]
+    rx_h = float(m["rx"])
+    ry_h = float(m["ry"])
+    y_front = float(m["y_front"])
+    y_back = float(m["y_back"])
+    z_max = float(m["z_max"])
+    neck_z = float(m["neck_z"])
+    eye_z = float(m["eye_z"])
+    shld_z = neck_z - 0.115
+
     surf_obj = tunic_obj if tunic_obj is not None else body_obj
-    shld_bvh = _build_region_bvh(surf_obj, z_min=1.05, z_max=1.32, abs_x_max=0.25)
+    shld_bvh = _build_region_bvh(surf_obj, z_min=1.04, z_max=1.32, abs_x_max=0.25)
+    head_bvh = _build_region_bvh(body_obj, z_min=neck_z + 0.01, z_max=z_max + 0.03, abs_x_max=0.11)
 
-    # 1) Sculpted hood canopy + drooping pointed tail (u: left..crown..right arch, v: brow rim..tail tip)
+    # 32 columns around the body: 0 = front (-Y), 8 = left (+X), 16 = back (+Y), 24 = right (-X)
+    cols = 32
+    # Rows 0..5: shoulder capelet; 5..7: full-360° neck cowl; 7..16: continuous hood canopy (open front cols)
+    cape_rows = 5
+    neck_rows = 2
+    hood_rows = 9
+
     bm = bmesh.new()
-    cols = 24
-    rows = 14
-    hood_grid: list[list[bmesh.types.BMVert]] = []
-    min_crown_r = head_r + 0.025
+    grid: list[list[bmesh.types.BMVert]] = []
 
-    for r in range(rows + 1):
-        v = r / rows
-        tail_t = max(0.0, (v - 0.56) / 0.44)
-        open_scale = 1.0 - (tail_t ** 1.25) * 0.88
-        rx = (head_r + 0.020) * open_scale + 0.006
-        rz = (head_r + 0.036) * (1.0 - tail_t * 0.72)
-        cy = head_c.y - 0.082 + v * 0.275
-        cz = head_c.z + 0.006 + math.sin(v * math.pi * 0.75) * 0.020 - (tail_t ** 1.55) * 0.130
+    # 1) Capelet (r = 0..5) + Full 360° Neck Cowl (r = 5..7)
+    for r in range(cape_rows + neck_rows + 1):
+        row_v: list[bmesh.types.BMVert] = []
+        if r <= cape_rows:
+            tv = r / cape_rows  # 0 = lower shoulder hem, 1 = collarbone/neck base
+            for c in range(cols):
+                ang = (c / cols) * math.tau
+                sx = math.sin(ang)
+                cy_d = -math.cos(ang)
+                scallop = abs(math.cos(ang))
+                z_lo = shld_z - 0.032 * scallop
+                z_hi = neck_z + 0.010
+                z = z_lo * (1.0 - tv) + z_hi * tv
+                lat = 0.210 * (1.0 - tv) + (rx_h * 0.72) * tv
+                ap = 0.165 * (1.0 - tv) + (ry_h * 0.70) * tv
+                x = hc.x + sx * lat
+                y = hc.y + cy_d * ap
+                pt = Vector((x, y, z))
+                if shld_bvh is not None:
+                    origin = Vector((hc.x + sx * 0.36, hc.y + cy_d * 0.34, z))
+                    direction = Vector((-sx, -cy_d, 0.0)).normalized()
+                    loc, nrm, _fidx, _d = shld_bvh.ray_cast(origin, direction, 0.38)
+                    if loc is None:
+                        loc, nrm, _fidx, _d = shld_bvh.find_nearest(pt)
+                    if loc is not None and nrm is not None:
+                        n_out = nrm.normalized()
+                        rad = Vector((x - hc.x, y - hc.y, 0.0))
+                        if rad.length > 1e-4 and n_out.dot(rad) < 0.0:
+                            n_out = -n_out
+                        pt = loc + n_out * (0.010 + 0.002 * (1.0 - tv))
+                row_v.append(bm.verts.new(pt))
+        else:
+            tn = (r - cape_rows) / neck_rows  # 0 = neck base, 1 = chin/jaw/nape rim
+            for c in range(cols):
+                ang = (c / cols) * math.tau
+                sx = math.sin(ang)
+                cy_d = -math.cos(ang)
+                rear_t = max(0.0, cy_d)
+                z = (neck_z + 0.010) * (1.0 - tn) + (neck_z + 0.068 + 0.022 * rear_t) * tn
+                lat = rx_h * (0.72 + 0.24 * tn)
+                ap = ry_h * (0.68 + 0.24 * tn)
+                x = hc.x + sx * lat
+                y = hc.y + cy_d * ap
+                pt = Vector((x, y, z))
+                if head_bvh is not None:
+                    origin = Vector((hc.x + sx * 0.24, hc.y + cy_d * 0.24, z))
+                    direction = Vector((-sx, -cy_d, 0.0)).normalized()
+                    loc, nrm, _fidx, _d = head_bvh.ray_cast(origin, direction, 0.26)
+                    if loc is not None and nrm is not None:
+                        n_out = nrm.normalized()
+                        rad = Vector((x - hc.x, y - hc.y, 0.0))
+                        if rad.length > 1e-4 and n_out.dot(rad) < 0.0:
+                            n_out = -n_out
+                        pt = loc + n_out * 0.012
+                row_v.append(bm.verts.new(pt))
+        grid.append(row_v)
+
+    for r in range(cape_rows + neck_rows):
+        for c in range(cols):
+            cn = (c + 1) % cols
+            bm.faces.new((grid[r][c], grid[r][cn], grid[r + 1][cn], grid[r + 1][c]))
+
+    # 2) Continuous Hood Canopy springing directly off the EXACT r=cape_rows+neck_rows vertices!
+    # Open front face spans cols [28..31, 0..4]; hood wraps seamlessly around cols [4..28] (25 verts).
+    hood_cols = [c % cols for c in range(4, 29)]  # 25 indices: 4 (left front-cheek) -> 16 (back nape) -> 28 (right front-cheek)
+    n_hc = len(hood_cols)
+    hood_grid: list[list[bmesh.types.BMVert]] = [[grid[cape_rows + neck_rows][c] for c in hood_cols]]
+
+    # Sweep upward over the skull toward top-center crown ridge, framing temples & brow sleekly
+    for hr in range(1, hood_rows + 1):
+        tv = hr / hood_rows  # 0 = neck/jaw rim, 1 = top-center crown ridge / peaked brow
         row_v = []
-        for c in range(cols + 1):
-            u = (c / cols) * 2.0 - 1.0
-            max_ang = math.radians(102.0 - tail_t * 14.0)
-            ang = u * max_ang
-            x = head_c.x + math.sin(ang) * rx
-            z = cz + math.cos(ang) * rz
-            y = cy
+        for idx, c in enumerate(hood_cols):
+            u = (idx / (n_hc - 1)) * 2.0 - 1.0  # -1 = left cheek rim, 0 = back center, +1 = right cheek rim
+            # Parametric wrap from side-cheek (-Y/+X) -> rear crown (+Y) -> side-cheek (-Y/-X)
+            base_ang = (c / cols) * math.tau
+            # Gently pull front edges forward toward temples while closing rear upward
+            edge_t = abs(u)  # 1 at front face rim, 0 at rear center
+            # Elevation from jaw (0°) up to crown (90°)
+            elev = math.radians(10.0 + 80.0 * tv)
+            # Crown height tapers slightly higher at front brow peak and droops softly into rear tail
+            peak_brow = math.exp(-(((1.0 - edge_t) / 0.25) ** 2))
+            z_target = (neck_z + 0.068) * (1.0 - tv) + (z_max + 0.026) * tv
+            if edge_t > 0.72:
+                # Front brow opening arches cleanly above eye_z + 0.056 (shows fringe & readable eyes!)
+                rim_blend = (edge_t - 0.72) / 0.28
+                z_rim = (eye_z - 0.025) * (1.0 - tv) + (eye_z + 0.064) * tv
+                z_target = z_target * (1.0 - rim_blend) + z_rim * rim_blend
 
-            # Soft rolled brow rim & subtle forward peak at top-center
-            if v < 0.24:
-                rim_t = 1.0 - v / 0.24
-                peak = math.exp(-((u / 0.36) ** 2))
-                y -= peak * 0.022 * rim_t
-                z += peak * 0.011 * rim_t
-                roll = math.sin(rim_t * math.pi) * 0.0065
-                x += math.sin(ang) * roll
-                z += math.cos(ang) * roll
+            # Spherical hug around skull with gentle liripipe droop at rear center
+            rx = (rx_h + 0.030) * math.cos(elev * 0.78)
+            ry = (ry_h + 0.034) * math.cos(elev * 0.72)
+            # Pull rear-top softly backward into a sculpted pointed medieval hood tail
+            tail_pull = (1.0 - edge_t) ** 1.7 * (tv ** 1.15)
+            sx = math.sin(base_ang)
+            cy_d = -math.cos(base_ang)
+            x = hc.x + sx * rx * (1.0 - 0.94 * (tv ** 2.2) * (1.0 - edge_t * 0.35))
+            y = hc.y + cy_d * ry + tail_pull * 0.145
+            z = z_target - tail_pull * 0.045
 
-            # Gentle organic radial drapery folds toward the tail
-            fold = math.sin(u * math.pi * 3.0 + v * 2.0) * (0.0020 + 0.0042 * v * (1.0 - tail_t))
-            x += math.sin(ang) * fold
-            z += math.cos(ang) * fold * 0.80
-
-            # Pull lower cheek edge smoothly inward toward neck (no flaring wings)
-            if abs(u) > 0.72 and v < 0.72:
-                ft = (abs(u) - 0.72) / 0.28
-                x = head_c.x + (x - head_c.x) * (1.0 - 0.14 * ft)
-                z -= 0.045 * ft
-                y += 0.012 * ft
-
-            # Guarantee smooth crown clearance over hair/scalp while keeping forehead opening readable
-            if 0.16 <= v < 0.82:
-                rel = Vector((x, y, z)) - head_c
-                if rel.length > 1e-4 and rel.length < min_crown_r:
-                    p = head_c + rel.normalized() * min_crown_r
-                    x, y, z = p.x, p.y, p.z
-
+            # Pull front face-opening edge forward past temples to frame brow
+            if edge_t > 0.80:
+                ft = (edge_t - 0.80) / 0.20
+                y = y * (1.0 - ft * 0.45) + (y_front - 0.012) * (ft * 0.45)
+            # Close centerline crown vertices cleanly to x = hc.x at top row
+            if hr == hood_rows:
+                x = hc.x
+                # Forward brow peak at front-center, tail tip at rear
+                y = (y_front - 0.018) * edge_t + (y_back + 0.155) * (1.0 - edge_t)
+                z = (z_max + 0.044) * edge_t + (z_max - 0.045) * (1.0 - edge_t)
+            else:
+                # Project interior hood points cleanly outside skull+hair BVHTree so ZERO hair pokes out
+                pt_cand = Vector((x, y, z))
+                if head_bvh is not None:
+                    d_vec = pt_cand - hc
+                    if d_vec.length > 1e-4:
+                        dn = d_vec.normalized()
+                        loc, _nrm, _fidx, _d = head_bvh.ray_cast(hc + dn * 0.28, -dn, 0.30)
+                        if loc is not None:
+                            min_r = (loc - hc).length + 0.032
+                            if d_vec.length < min_r:
+                                pt_cand = hc + dn * min_r
+                                x, y, z = pt_cand.x, pt_cand.y, pt_cand.z
+                # Keep sleek width covering hair cleanly on temples
+                if abs(x - hc.x) > rx_h + 0.040:
+                    x = hc.x + math.copysign(rx_h + 0.040, x - hc.x)
             row_v.append(bm.verts.new(Vector((x, y, z))))
         hood_grid.append(row_v)
 
-    for r in range(rows):
-        for c in range(cols):
-            bm.faces.new((hood_grid[r][c], hood_grid[r][c + 1], hood_grid[r + 1][c + 1], hood_grid[r + 1][c]))
+    for hr in range(hood_rows):
+        for idx in range(n_hc - 1):
+            bm.faces.new((
+                hood_grid[hr][idx],
+                hood_grid[hr][idx + 1],
+                hood_grid[hr + 1][idx + 1],
+                hood_grid[hr + 1][idx],
+            ))
 
-    # 2) Continuous snug neck wrap & scalloped shoulder capelet projected onto shoulders/chest/back
-    cap_cols = 32
-    cap_rows = 8
-    cap_grid: list[list[bmesh.types.BMVert]] = []
-    for r in range(cap_rows + 1):
-        tv = r / cap_rows  # 0 = upper neck base (tucked cleanly inside hood base), 1 = scalloped shoulder hem
-        row_v = []
-        for c in range(cap_cols):
-            ang = (c / cap_cols) * math.tau  # 0 = front (-Y), pi/2 = left (+X), pi = back (+Y)
-            sx = math.sin(ang)
-            cy_dir = -math.cos(ang)
-            r_lat = (head_r * 0.64) + tv * 0.175
-            r_ap = (head_r * 0.60) + tv * 0.130
-            # Scalloped front & rear point silhouette; raise rear neck wrap so zero nape skin shows
-            scallop = abs(math.cos(ang))
-            rear_t = max(0.0, cy_dir)
-            z_top = neck_z + 0.088 + 0.032 * rear_t
-            z_bot = shld_z - 0.038 * scallop
-            z = z_top * (1.0 - tv) + z_bot * tv
-            x = head_c.x + sx * r_lat
-            y = head_c.y + cy_dir * r_ap
-            pt = Vector((x, y, z))
-
-            if shld_bvh is not None:
-                probe = Vector((head_c.x + sx * 0.36, head_c.y + cy_dir * 0.34, z))
-                loc, nrm, _fidx, _d = shld_bvh.find_nearest(probe if tv > 0.35 else pt)
-                if loc is not None and nrm is not None:
-                    n_out = nrm.normalized()
-                    # Ensure outward push away from neck/chest center
-                    radial = Vector((x - head_c.x, y - head_c.y, 0.0))
-                    if radial.length > 1e-4 and n_out.dot(radial) < 0.0:
-                        n_out = -n_out
-                    clear = 0.009 + 0.004 * tv
-                    if tv >= 0.25:
-                        pt = loc + n_out * clear
-                    else:
-                        if (pt - loc).dot(n_out) < clear:
-                            pt = loc + n_out * clear
-            row_v.append(bm.verts.new(pt))
-        cap_grid.append(row_v)
-
-    for r in range(cap_rows):
-        for c in range(cap_cols):
-            cn = (c + 1) % cap_cols
-            bm.faces.new((cap_grid[r][c], cap_grid[r][cn], cap_grid[r + 1][cn], cap_grid[r + 1][c]))
-
+    # Weld top crown ridge centerline doubles cleanly
+    bmesh.ops.remove_doubles(bm, verts=hood_grid[-1], dist=0.008)
     bm.normal_update()
+
     mesh = bpy.data.meshes.new(f"{name}Mesh")
     bm.to_mesh(mesh)
     bm.free()
@@ -316,7 +406,7 @@ def sew_medieval_hood_capelet(
     bpy.ops.object.modifier_apply(modifier=sub.name)
 
     sm = hood.modifiers.new("SmoothHood", "SMOOTH")
-    sm.factor = 0.30
+    sm.factor = 0.28
     sm.iterations = 2
     bpy.ops.object.modifier_apply(modifier=sm.name)
 
@@ -327,13 +417,12 @@ def sew_medieval_hood_capelet(
 
     hood.data.materials.append(_make_mat("StudioHoodMat", (0.24, 0.27, 0.31, 1.0), 0.60))
 
-    # Weight canopy 100% Head; smooth neck blend into body DATA_TRANSFER on shoulder capelet
     if arm_obj is not None and "Head" in arm_obj.data.bones:
         transfer_body_weights(hood, body_obj, arm_obj, max_influences=4)
         vg_head = hood.vertex_groups.get("Head") or hood.vertex_groups.new(name="Head")
         for vi, v in enumerate(hood.data.vertices):
             wz = v.co.z
-            if wz >= neck_z + 0.085:
+            if wz >= neck_z + 0.080:
                 for vg in hood.vertex_groups:
                     if vg.name != "Head":
                         try:
@@ -349,49 +438,58 @@ def sew_cloth_bandana_mask(
     arm_obj: bpy.types.Object | None = None,
     name: str = "Head_Facemask",
 ) -> bpy.types.Object:
-    """Build a smooth, snug wrapped cloth bandana covering nose bridge, cheeks, mouth & chin.
+    """Snug head-only raycast cloth half-mask covering nose, cheeks, mouth & chin (zero wings)."""
+    m = _skull_metrics(body_obj, arm_obj)
+    hc: Vector = m["center"]  # type: ignore[assignment]
+    neck_z = float(m["neck_z"])
+    eye_z = float(m["eye_z"])
+    chin_z = float(m["chin_z"])
+    top_nose_z = eye_z - 0.012
+    bot_chin_z = chin_z - 0.014
+    front_h = max(0.082, top_nose_z - bot_chin_z)
+    back_h = 0.032
 
-    Anchored directly below MPFB2 eye sockets and weighted 100% to `Head` so it never pinches
-    backward across the lips or stretches when the neck turns.
-    """
-    head_c, head_r = _head_metrics(body_obj, arm_obj)
-    eye_pos = body_obj.get("eye_left_pos")
-    eye_z = float(eye_pos[2]) if eye_pos is not None else (head_c.z - 0.015)
-    top_nose_z = eye_z - 0.014
-    # Cover nose, cheeks, mouth, AND chin completely (snug, tucked cleanly inside hood cheeks)
-    front_h = 0.106
-    back_h = 0.028
+    face_bvh = _build_region_bvh(body_obj, z_min=neck_z + 0.015, z_max=float(m["z_max"]) + 0.02, abs_x_max=0.095)
 
     bm = bmesh.new()
-    cols = 28
-    rows = 9
+    cols = 32
+    rows = 8
     grid: list[list[bmesh.types.BMVert]] = []
-
-    body_inv = body_obj.matrix_world.inverted()
-    body_mw = body_obj.matrix_world
-    nmat = body_mw.to_3x3()
 
     for r in range(rows + 1):
         v = r / rows
         row_v = []
         for c in range(cols):
-            ang = (c / cols) * math.tau  # 0 = front (-Y), pi/2 = side (+X), pi = back (+Y)
+            ang = (c / cols) * math.tau  # 0 = front (-Y), pi = back (+Y)
             front_t = math.cos(ang) * 0.5 + 0.5
-            top_z = top_nose_z * front_t + (top_nose_z - 0.022) * (1.0 - front_t)
-            h = front_h * (front_t ** 0.78) + back_h * (1.0 - front_t)
+            top_z = top_nose_z * front_t + (top_nose_z - 0.026) * (1.0 - front_t)
+            h = front_h * (front_t ** 0.72) + back_h * (1.0 - front_t)
             z = top_z - v * h
-
             ray = Vector((math.sin(ang), -math.cos(ang), 0.0)).normalized()
-            probe = Vector((head_c.x, head_c.y, z)) + ray * 0.22
-            hit, loc, nrm, _ = body_obj.closest_point_on_mesh(body_inv @ probe)
-            if hit:
-                wp = body_mw @ loc
-                wn = (nmat @ nrm).normalized()
-                # Slightly more clearance over front nose/lips so cloth drapes smoothly with zero imprint
-                clear = 0.0022 + 0.0025 * front_t
-                pt = wp + wn * clear
-            else:
-                pt = Vector((head_c.x + ray.x * (head_r + 0.008), head_c.y + ray.y * (head_r + 0.008), z))
+            pt = Vector((hc.x + ray.x * 0.088, hc.y + ray.y * 0.095, z))
+            if face_bvh is not None:
+                origin = Vector((hc.x, hc.y, z)) + ray * 0.22
+                loc, nrm, _fidx, _d = face_bvh.ray_cast(origin, -ray, 0.24)
+                if loc is not None and nrm is not None:
+                    n_out = nrm.normalized()
+                    if n_out.dot(ray) < 0.0:
+                        n_out = -n_out
+                    clear = 0.0095 + 0.0115 * (front_t ** 1.4)
+                    pt = loc + n_out * clear
+                else:
+                    loc2, nrm2, _f2, _d2 = face_bvh.find_nearest(Vector((hc.x, hc.y, z)) + ray * 0.085)
+                    if loc2 is not None and nrm2 is not None:
+                        n_out = nrm2.normalized()
+                        if n_out.dot(ray) < 0.0:
+                            n_out = -n_out
+                        pt = loc2 + n_out * (0.0075 + 0.006 * front_t)
+            # Strict radial clamp so mask can NEVER flare into butterfly wings toward shoulders
+            dx, dy = pt.x - hc.x, pt.y - hc.y
+            rad_xy = math.hypot(dx, dy)
+            if rad_xy > 0.115:
+                s = 0.115 / rad_xy
+                pt.x = hc.x + dx * s
+                pt.y = hc.y + dy * s
             row_v.append(bm.verts.new(pt))
         grid.append(row_v)
 
@@ -410,13 +508,13 @@ def sew_cloth_bandana_mask(
     mask = bpy.data.objects.new(name, mesh)
     bpy.context.scene.collection.objects.link(mask)
 
-    # Light smoothing so cloth hugs face & jaw cleanly without bridging cheek-to-ear
-    sm = mask.modifiers.new("SmoothMask", "SMOOTH")
-    sm.factor = 0.38
-    sm.iterations = 3
     bpy.ops.object.select_all(action="DESELECT")
     mask.select_set(True)
     bpy.context.view_layer.objects.active = mask
+
+    sm = mask.modifiers.new("SmoothMask", "SMOOTH")
+    sm.factor = 0.52
+    sm.iterations = 5
     bpy.ops.object.modifier_apply(modifier=sm.name)
 
     sub = mask.modifiers.new("SubsurfMask", "SUBSURF")
@@ -424,13 +522,12 @@ def sew_cloth_bandana_mask(
     sub.render_levels = 1
     bpy.ops.object.modifier_apply(modifier=sub.name)
 
-    # Subtle horizontal cloth wrap folds
     bm_p = bmesh.new()
     bm_p.from_mesh(mask.data)
     bm_p.normal_update()
     for vert in bm_p.verts:
-        pleat = math.sin(vert.co.z * 165.0) * 0.0011
-        vert.co += vert.normal * (0.0014 + pleat)
+        pleat = math.sin(vert.co.z * 170.0) * 0.0010
+        vert.co += vert.normal * (0.0012 + pleat)
     bm_p.to_mesh(mask.data)
     bm_p.free()
 
@@ -661,32 +758,51 @@ def build_overlay_spaulders(
     arm_obj: bpy.types.Object | None = None,
     name: str = "Spaulders_Armor",
 ) -> bpy.types.Object:
-    """Compact layered leather shoulder guards centered on UpperArm.L/.R, clear of the smooth hood mantle."""
-    sh_l_z = arm_obj.data.bones["UpperArm.L"].head_local.z if (arm_obj and "UpperArm.L" in arm_obj.data.bones) else 1.21
-    sh_l_x = abs(arm_obj.data.bones["UpperArm.L"].head_local.x) if (arm_obj and "UpperArm.L" in arm_obj.data.bones) else 0.165
-
+    """Clean parametric layered leather shoulder pauldrons projected onto the hood mantle (zero sawtooth edges)."""
+    hood_bvh = _build_region_bvh(hood_obj, z_min=1.10, z_max=1.34, abs_x_max=0.30)
     bm = bmesh.new()
-    bm.from_mesh(hood_obj.data)
-    mw = hood_obj.matrix_world
-    nmat = mw.to_3x3()
 
-    to_del = []
-    for f in bm.faces:
-        fc = mw @ f.calc_center_median()
-        if not ((sh_l_z - 0.045) <= fc.z <= (sh_l_z + 0.060) and (sh_l_x - 0.050) <= abs(fc.x) <= (sh_l_x + 0.075)):
-            to_del.append(f)
-    if to_del:
-        bmesh.ops.delete(bm, geom=to_del, context="FACES")
-    bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+    for sx, bn in ((1.0, "UpperArm.L"), (-1.0, "UpperArm.R")):
+        if arm_obj is not None and bn in arm_obj.data.bones:
+            sh = arm_obj.matrix_world @ arm_obj.data.bones[bn].head_local
+        else:
+            sh = Vector((sx * 0.165, -0.02, 1.20))
+
+        # Two smooth overlapping domed leather plates (upper shoulder cap + lower outer lame)
+        for plate_idx, (z_off, span_y, span_x, dz_drop, clr) in enumerate((
+            (0.036, 0.088, 0.072, 0.056, 0.0085),
+            (0.004, 0.076, 0.068, 0.050, 0.0055),
+        )):
+            rows, cols = 6, 12
+            pgrid: list[list[bmesh.types.BMVert]] = []
+            for r in range(rows + 1):
+                tv = r / rows  # 0 = inner top edge near collar, 1 = outer lower hem over deltoid
+                row_v = []
+                for c in range(cols + 1):
+                    tu = (c / cols) * 2.0 - 1.0  # -1 = front, +1 = back
+                    ang = tu * math.radians(66.0)
+                    y = sh.y + math.sin(ang) * span_y * (0.82 + 0.25 * tv)
+                    x = sh.x + sx * (-0.015 + tv * span_x * math.cos(ang * 0.5))
+                    z = sh.z + z_off - (tv ** 1.35) * dz_drop - (tu * tu) * 0.012
+                    pt = Vector((x, y, z))
+                    if hood_bvh is not None:
+                        loc, nrm, _fidx, _d = hood_bvh.find_nearest(pt)
+                        if loc is not None and nrm is not None:
+                            n_out = nrm.normalized()
+                            out_ref = Vector((sx * 0.65, math.sin(ang) * 0.35, 0.65)).normalized()
+                            if n_out.dot(out_ref) < 0.0:
+                                n_out = -n_out
+                            pt = loc + n_out * (clr + (0.002 if plate_idx == 0 and r == 0 else 0.0))
+                    row_v.append(bm.verts.new(pt))
+                pgrid.append(row_v)
+            for r in range(rows):
+                for c in range(cols):
+                    if sx > 0:
+                        bm.faces.new((pgrid[r][c], pgrid[r][c + 1], pgrid[r + 1][c + 1], pgrid[r + 1][c]))
+                    else:
+                        bm.faces.new((pgrid[r][c], pgrid[r + 1][c], pgrid[r + 1][c + 1], pgrid[r][c + 1]))
+
     bm.normal_update()
-
-    # Push cleanly outside hood mantle so zero overlap faces occur
-    for v in bm.verts:
-        wp = mw @ v.co
-        wn = (nmat @ v.normal).normalized()
-        ridge = 0.0038 if (sh_l_z - 0.005 <= wp.z <= sh_l_z + 0.018) else 0.0
-        v.co = wp + wn * (0.0075 + ridge)
-
     mesh = bpy.data.meshes.new(f"{name}Mesh")
     bm.to_mesh(mesh)
     bm.free()
@@ -700,13 +816,13 @@ def build_overlay_spaulders(
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
 
-    sm = obj.modifiers.new("SmoothSpaulders", "SMOOTH")
-    sm.factor = 0.50
-    sm.iterations = 4
-    bpy.ops.object.modifier_apply(modifier=sm.name)
+    sub = obj.modifiers.new("SubsurfSpaulders", "SUBSURF")
+    sub.levels = 1
+    sub.render_levels = 1
+    bpy.ops.object.modifier_apply(modifier=sub.name)
 
     sol = obj.modifiers.new("Solidify", "SOLIDIFY")
-    sol.thickness = 0.0042
+    sol.thickness = 0.0045
     sol.offset = 1.0
     bpy.ops.object.modifier_apply(modifier=sol.name)
 
