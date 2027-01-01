@@ -254,7 +254,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "render_closeup",
-        "description": "Render a raking-light close-up PNG of full, face, head, hair, hands, boots, cloak, or a named object/bone.",
+        "description": "Render a raking-light close-up PNG of full, face, head, hair, neck, elbow, hips, hands, boots, cloak, or a named object/bone.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -262,6 +262,7 @@ TOOLS: list[dict[str, Any]] = [
                 "target": {"type": "string", "default": ""},
                 "output_path": {"type": "string", "default": ""},
                 "clay": {"type": "boolean", "default": True},
+                "zone_id": {"type": "boolean", "default": False},
                 "azimuth_deg": {"type": "number", "default": 24.0},
                 "elevation_deg": {"type": "number", "default": 8.0},
                 "resolution": {"type": "integer", "default": 640},
@@ -271,13 +272,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "render_turntable",
-        "description": "Render a horizontal turntable strip PNG (plus optional face close-up tile) in grey-resin clay or textured mode.",
+        "description": "Render a horizontal turntable strip PNG (plus optional face close-up tile) in grey-resin clay, zone-id, or textured mode.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "angles": {"type": "integer", "default": 4},
                 "output_path": {"type": "string", "default": ""},
                 "clay": {"type": "boolean", "default": True},
+                "zone_id": {"type": "boolean", "default": False},
                 "elevation_deg": {"type": "number", "default": 8.0},
                 "tile_size": {"type": "integer", "default": 420},
                 "include_face_closeup": {"type": "boolean", "default": True},
@@ -294,6 +296,7 @@ TOOLS: list[dict[str, Any]] = [
                 "frames": {"type": "integer", "default": 8},
                 "output_path": {"type": "string", "default": ""},
                 "clay": {"type": "boolean", "default": True},
+                "zone_id": {"type": "boolean", "default": False},
                 "camera_angles": {"type": "array", "items": {"type": "string"}, "default": ["side", "front_34"]},
                 "tile_size": {"type": "integer", "default": 320},
             },
@@ -301,12 +304,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "check_clipping",
-        "description": "Detect mesh-to-mesh intersections across animation frames via BVHTree.overlap.",
+        "description": "Detect mesh-to-mesh intersections across animation frames via BVHTree.overlap (supports auto_pairs all-pairs matrix).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action_name": {"type": "string", "default": ""},
                 "pairs": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "default": []},
+                "auto_pairs": {"type": "boolean", "default": False},
+                "ignore_pairs": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "default": []},
                 "frame_step": {"type": "integer", "default": 1},
                 "min_overlap_faces": {"type": "integer", "default": 2},
             },
@@ -335,6 +340,14 @@ TOOLS: list[dict[str, Any]] = [
                 "mesh_name": {"type": "string", "default": ""},
                 "max_influences": {"type": "integer", "default": 4},
             },
+        },
+    },
+    {
+        "name": "audit_character_rig",
+        "description": "Audit heroic proportions (heads tall), hand-to-head ratio, stance width ratio, elbow weight blend band, and sheath socket Z bounds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
         },
     },
     {

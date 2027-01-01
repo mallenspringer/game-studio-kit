@@ -74,7 +74,7 @@ def main() -> None:
         tools_resp = client.send("tools/list")
         assert tools_resp is not None
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-        assert len(tool_names) == 15, f"Expected 15 tools, got {len(tool_names)}: {tool_names}"
+        assert len(tool_names) == 16, f"Expected 16 tools, got {len(tool_names)}: {tool_names}"
         print(f"[PASS] tools/list -> {len(tool_names)} tools")
 
         conn, err = client.call_tool("session_connect", {"mode": "headless"})
@@ -108,6 +108,11 @@ def main() -> None:
         assert not err and closeup_p.exists() and closeup_p.stat().st_size > 1000, cu
         print(f"[PASS] render_closeup -> {closeup_p.name} ({closeup_p.stat().st_size} bytes)")
 
+        zid_p = OUT_DIR / "mcp_zone_id_closeup.png"
+        zi, err = client.call_tool("render_closeup", {"region": "full", "zone_id": True, "resolution": 448, "output_path": str(zid_p)})
+        assert not err and zid_p.exists() and zid_p.stat().st_size > 1000, zi
+        print(f"[PASS] render_closeup(zone_id=True) -> {zid_p.name} ({zid_p.stat().st_size} bytes)")
+
         tt_p = OUT_DIR / "mcp_turntable.png"
         tt, err = client.call_tool("render_turntable", {"angles": 4, "include_face_closeup": True, "tile_size": 320, "clay": True, "output_path": str(tt_p)})
         assert not err and tt_p.exists() and tt_p.stat().st_size > 1000, tt
@@ -118,9 +123,13 @@ def main() -> None:
         assert not err and cs_p.exists() and cs_p.stat().st_size > 1000, cs
         print(f"[PASS] render_anim_contact_sheet -> {cs_p.name} ({cs_p.stat().st_size} bytes)")
 
-        clip, err = client.call_tool("check_clipping", {"action_name": "walk", "frame_step": 3})
+        clip, err = client.call_tool("check_clipping", {"action_name": "walk", "auto_pairs": True, "frame_step": 6})
         assert not err and "pairs" in clip and len(clip["pairs"]) >= 1, clip
-        print(f"[PASS] check_clipping -> passed={clip['passed']}, pairs={len(clip['pairs'])}, hits={clip['pairs'][0]['max_overlap_pairs']}")
+        print(f"[PASS] check_clipping(auto_pairs=True) -> passed={clip['passed']}, pairs={len(clip['pairs'])}")
+
+        aud, err = client.call_tool("audit_character_rig")
+        assert not err and "heads_tall" in aud and "stance_ratio" in aud, aud
+        print(f"[PASS] audit_character_rig -> passed={aud['passed']}, heads={aud['heads_tall']}, hand={aud['hand_to_head_ratio']}, stance={aud['stance_ratio']}, issues={aud['issues']}")
 
         fc, err = client.call_tool("inspect_foot_contact", {"action_name": "walk"})
         assert not err and fc["recommended_stride_extra"] > 0.1, fc

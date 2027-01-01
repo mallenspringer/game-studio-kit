@@ -128,9 +128,61 @@ def _make_clay_material() -> bpy.types.Material:
     return mat
 
 
+def _zone_id_color(obj_name: str) -> tuple[float, float, float, float]:
+    """Return a high-contrast semantic matte color for clipping/boundary inspection."""
+    n = obj_name.lower()
+    if any(k in n for k in ("skin", "body")):
+        return (0.98, 0.72, 0.58, 1.0)  # warm peach
+    if "hood" in n:
+        return (0.05, 0.85, 0.25, 1.0)  # bright emerald
+    if any(k in n for k in ("cape", "cloak")):
+        return (0.05, 0.78, 0.75, 1.0)  # teal
+    if any(k in n for k in ("tunic", "jerkin", "shirt", "robe", "armor")):
+        return (0.90, 0.12, 0.15, 1.0)  # crimson
+    if any(k in n for k in ("trouser", "pant", "leg")):
+        return (0.12, 0.35, 0.96, 1.0)  # cobalt
+    if any(k in n for k in ("spaulder", "pauldron", "shoulder")):
+        return (0.12, 0.92, 0.98, 1.0)  # bright cyan
+    if any(k in n for k in ("bracer", "glove", "hand")):
+        return (0.98, 0.90, 0.08, 1.0)  # vivid yellow
+    if "lace" in n:
+        return (0.98, 0.12, 0.82, 1.0)  # magenta
+    if any(k in n for k in ("boot", "shoe")):
+        return (0.98, 0.45, 0.05, 1.0)  # orange
+    if "mask" in n:
+        return (0.62, 0.18, 0.96, 1.0)  # purple
+    if "hair" in n:
+        return (0.64, 0.34, 0.12, 1.0)  # amber-brown
+    if any(k in n for k in ("belt", "pouch", "buckle")):
+        return (0.55, 0.95, 0.12, 1.0)  # lime
+    if any(k in n for k in ("weapon", "dagger", "sword", "sheath", "prop", "whetstone")):
+        return (0.95, 0.95, 0.98, 1.0)  # white-silver
+    # Fallback distinct hashed hue
+    import colorsys
+    h = (sum(ord(c) * (i + 7) for i, c in enumerate(n)) % 360) / 360.0
+    r, g, b = colorsys.hsv_to_rgb(h, 0.82, 0.92)
+    return (r, g, b, 1.0)
+
+
+def _make_zone_id_material(obj_name: str) -> bpy.types.Material:
+    safe = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in obj_name)
+    mat = bpy.data.materials.new(f"_StudioMcpZone_{safe}")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = _zone_id_color(obj_name)
+    bsdf.inputs["Roughness"].default_value = 0.88
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.08
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    return mat
+
+
 @contextlib.contextmanager
-def _temp_studio_rig(center: Vector, radius: float, clay: bool):
-    """Temporarily install raking 3-point lights, camera, and optional clay material; restore cleanly."""
+def _temp_studio_rig(center: Vector, radius: float, clay: bool, zone_id: bool = False):
+    """Temporarily install raking 3-point lights, camera, and optional clay/zone-id materials; restore cleanly."""
     scene = bpy.context.scene
     prev_cam = scene.camera
     prev_engine = scene.render.engine
@@ -178,7 +230,15 @@ def _temp_studio_rig(center: Vector, radius: float, clay: bool):
     scene.camera = cam
     temp_objs.append(cam)
 
-    if clay:
+    if zone_id:
+        for o in _visible_renderable_objs():
+            if o.type == "MESH" and o.data is not None:
+                saved_mats.append((o, list(o.data.materials)))
+                zmat = _make_zone_id_material(o.name)
+                temp_mats.append(zmat)
+                o.data.materials.clear()
+                o.data.materials.append(zmat)
+    elif clay:
         clay_mat = _make_clay_material()
         temp_mats.append(clay_mat)
         for o in _visible_renderable_objs():
@@ -293,9 +353,37 @@ def _resolve_region_focus(region: str, target: str) -> tuple[Vector, float, floa
         return fc, max(0.42, height * 0.32), 70.0
     if r == "boots":
         return Vector((full_center.x, full_center.y, mins.z + height * 0.10)), max(0.65, height * 0.55), 65.0
+    if r == "neck":
+        bp = _find_bone_world_pos(arm, ("Neck", "neck_01", "neck")) if arm else None
+        fc = bp if bp is not None else Vector((full_center.x, full_center.y, maxs.z - height * 0.16))
+        return fc, max(0.42, height * 0.34), 80.0
+    if r == "elbow":
+        bp = _find_bone_world_pos(arm, ("LowerArm.L", "lowerarm_l", "LowerArm.R", "lowerarm_r")) if arm else None
+        fc = bp if bp is not None else Vector((full_center.x + height * 0.18, full_center.y, mins.z + height * 0.68))
+        return fc, max(0.44, height * 0.34), 75.0
+    if r == "hips":
+        bp = _find_bone_world_pos(arm, ("Hips", "pelvis", "hips")) if arm else None
+        fc = bp if bp is not None else Vector((full_center.x, full_center.y, mins.z + height * 0.52))
+        return fc, max(0.62, height * 0.50), 62.0
     if r in ("cloak", "cape"):
         return Vector((full_center.x, full_center.y + height * 0.06, mins.z + height * 0.52)), max(1.3, height * 1.15), 55.0
     return full_center, height * 1.95, 58.0
+
+
+def _find_bone_name(arm_obj: bpy.types.Object | None, candidates: tuple[str, ...]) -> str | None:
+    if arm_obj is None or arm_obj.data is None:
+        return None
+    for name in candidates:
+        if name in arm_obj.data.bones:
+            return name
+    return None
+
+
+def _find_bone_world_pos(arm_obj: bpy.types.Object | None, candidates: tuple[str, ...], use_tail: bool = False) -> Vector | None:
+    bn = _find_bone_name(arm_obj, candidates)
+    if bn is None or arm_obj is None:
+        return None
+    return _get_bone_world_pos(arm_obj, bn, use_tail=use_tail)
 
 
 # ---------------------------------------------------------------------------
@@ -443,6 +531,7 @@ def handle_render_closeup(args: dict[str, Any]) -> dict[str, Any]:
     out_path = Path(args.get("output_path") or (_TEMP_DIR / f"closeup_{region}.png")).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     clay = bool(args.get("clay", True))
+    zone_id = bool(args.get("zone_id", False))
     az = float(args.get("azimuth_deg", 24.0))
     el = float(args.get("elevation_deg", 8.0))
     res = int(args.get("resolution", 640))
@@ -450,7 +539,7 @@ def handle_render_closeup(args: dict[str, Any]) -> dict[str, Any]:
 
     focus, dist, lens = _resolve_region_focus(region, target)
     scene = bpy.context.scene
-    with _temp_studio_rig(focus, radius=max(0.4, dist * 0.55), clay=clay) as cam:
+    with _temp_studio_rig(focus, radius=max(0.4, dist * 0.55), clay=clay, zone_id=zone_id) as cam:
         scene.render.resolution_x = res
         scene.render.resolution_y = res
         if hasattr(scene.eevee, "taa_render_samples"):
@@ -466,6 +555,7 @@ def handle_render_turntable(args: dict[str, Any]) -> dict[str, Any]:
     out_path = Path(args.get("output_path") or (_TEMP_DIR / "turntable.png")).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     clay = bool(args.get("clay", True))
+    zone_id = bool(args.get("zone_id", False))
     el = float(args.get("elevation_deg", 8.0))
     tile = max(256, min(1024, int(args.get("tile_size", 420))))
     inc_face = bool(args.get("include_face_closeup", True))
@@ -473,7 +563,7 @@ def handle_render_turntable(args: dict[str, Any]) -> dict[str, Any]:
     focus, dist, lens = _resolve_region_focus("full", "")
     scene = bpy.context.scene
     tiles: list[Path] = []
-    with _temp_studio_rig(focus, radius=max(0.6, dist * 0.45), clay=clay) as cam:
+    with _temp_studio_rig(focus, radius=max(0.6, dist * 0.45), clay=clay, zone_id=zone_id) as cam:
         scene.render.resolution_x = tile
         scene.render.resolution_y = tile
         if hasattr(scene.eevee, "taa_render_samples"):
@@ -504,6 +594,7 @@ def handle_render_anim_contact_sheet(args: dict[str, Any]) -> dict[str, Any]:
     out_path = Path(args.get("output_path") or (_TEMP_DIR / f"contact_{action_name or 'anim'}.png")).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     clay = bool(args.get("clay", True))
+    zone_id = bool(args.get("zone_id", False))
     cam_angles = args.get("camera_angles") or ["side", "front_34"]
     tile = max(200, min(640, int(args.get("tile_size", 320))))
 
@@ -528,7 +619,7 @@ def handle_render_anim_contact_sheet(args: dict[str, Any]) -> dict[str, Any]:
     rows: list[list[Path]] = []
     temp_files: list[Path] = []
     try:
-        with _temp_studio_rig(focus, radius=max(0.6, dist * 0.45), clay=clay) as cam:
+        with _temp_studio_rig(focus, radius=max(0.6, dist * 0.45), clay=clay, zone_id=zone_id) as cam:
             scene.render.resolution_x = tile
             scene.render.resolution_y = tile
             if hasattr(scene.eevee, "taa_render_samples"):
@@ -557,7 +648,10 @@ def handle_render_anim_contact_sheet(args: dict[str, Any]) -> dict[str, Any]:
 
 def handle_check_clipping(args: dict[str, Any]) -> dict[str, Any]:
     action_name = args.get("action_name", "")
-    pairs = args.get("pairs") or []
+    pairs = list(args.get("pairs") or [])
+    auto_pairs = bool(args.get("auto_pairs", False))
+    ignore_raw = args.get("ignore_pairs") or []
+    ignore_set = {frozenset((str(p[0]).lower(), str(p[1]).lower())) for p in ignore_raw if len(p) >= 2}
     frame_step = max(1, int(args.get("frame_step", 1)))
     min_overlap = int(args.get("min_overlap_faces", 2))
 
@@ -574,17 +668,24 @@ def handle_check_clipping(args: dict[str, Any]) -> dict[str, Any]:
     else:
         f0, f1 = scene.frame_current, scene.frame_current
 
-    # Smart auto-pairing when none provided
+    # Automatic all-pairs matrix (excludes eyes and ignore_pairs) or legacy smart pairing
     if not pairs:
         meshes = [o for o in bpy.data.objects if o.type == "MESH" and not o.hide_render]
-        cloth = [o.name for o in meshes if any(k in o.name.lower() for k in ("cape", "cloak", "coat", "robe", "skirt", "scarf"))]
-        bodies = [o.name for o in meshes if any(k in o.name.lower() for k in ("body", "hero", "torso", "leg"))]
-        for c in cloth:
-            for b in bodies:
-                if c != b:
-                    pairs.append([c, b])
-        if not pairs and len(meshes) >= 2:
-            pairs = [[meshes[0].name, meshes[1].name]]
+        if auto_pairs:
+            cand = [o.name for o in meshes if "eye" not in o.name.lower()]
+            for i in range(len(cand)):
+                for j in range(i + 1, len(cand)):
+                    if frozenset((cand[i].lower(), cand[j].lower())) not in ignore_set:
+                        pairs.append([cand[i], cand[j]])
+        else:
+            cloth = [o.name for o in meshes if any(k in o.name.lower() for k in ("cape", "cloak", "coat", "robe", "skirt", "scarf"))]
+            bodies = [o.name for o in meshes if any(k in o.name.lower() for k in ("body", "hero", "torso", "leg"))]
+            for c in cloth:
+                for b in bodies:
+                    if c != b and frozenset((c.lower(), b.lower())) not in ignore_set:
+                        pairs.append([c, b])
+            if not pairs and len(meshes) >= 2:
+                pairs = [[meshes[0].name, meshes[1].name]]
 
     pair_reports = []
     all_passed = True
@@ -800,6 +901,154 @@ def handle_session_status(_args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def handle_audit_character_rig(_args: dict[str, Any]) -> dict[str, Any]:
+    """Audit heroic proportions, hand ratio, stance width, elbow weight band, and sheath Z bounds."""
+    arm = _get_primary_armature()
+    if arm is None:
+        raise RuntimeError("No Armature found in scene.")
+
+    objs = _visible_renderable_objs()
+    body_candidates = [o for o in objs if o.type == "MESH" and any(k in o.name.lower() for k in ("skin", "body", "hero"))]
+    primary_body = body_candidates[0] if body_candidates else None
+    mins, maxs, _ = _world_aabb(body_candidates if body_candidates else objs)
+    height_m = max(0.05, float(maxs.z - mins.z))
+
+    head_bn = _find_bone_name(arm, ("Head", "head"))
+    head_h = 0.0
+    if head_bn:
+        hb = arm.data.bones[head_bn]
+        head_h = float(((arm.matrix_world @ hb.tail_local) - (arm.matrix_world @ hb.head_local)).length)
+    if head_h < 0.05:
+        head_h = height_m / 6.5
+    heads_tall = height_m / max(1e-4, head_h)
+
+    issues: list[str] = []
+    heads_ok = 5.6 <= heads_tall <= 7.4
+    if not heads_ok:
+        issues.append(f"heads_tall={heads_tall:.2f} outside [5.6, 7.4]")
+
+    # Hand-to-head ratio across all visible meshes (catches oven-mitt gloves)
+    hand_spans: list[float] = []
+    for side_cands in (("Hand.L", "hand_l"), ("Hand.R", "hand_r")):
+        h_bn = _find_bone_name(arm, side_cands)
+        if not h_bn:
+            continue
+        pts: list[Vector] = []
+        for o in objs:
+            if o.type != "MESH" or o.data is None:
+                continue
+            vg = o.vertex_groups.get(h_bn)
+            if vg is None:
+                continue
+            idx = vg.index
+            mw = o.matrix_world
+            for v in o.data.vertices:
+                for g in v.groups:
+                    if g.group == idx and g.weight >= 0.5:
+                        pts.append(mw @ v.co)
+                        break
+        if len(pts) >= 4:
+            span = max(
+                max(p.x for p in pts) - min(p.x for p in pts),
+                max(p.y for p in pts) - min(p.y for p in pts),
+                max(p.z for p in pts) - min(p.z for p in pts),
+            )
+            hand_spans.append(float(span))
+    hand_to_head_ratio = (max(hand_spans) / max(1e-4, head_h)) if hand_spans else 0.0
+    hand_ok = (hand_to_head_ratio <= 1.08) if hand_spans else True
+    if not hand_ok:
+        issues.append(f"hand_to_head_ratio={hand_to_head_ratio:.2f} > 1.08 (oversized hands/gloves)")
+
+    # Stance ratio: ankle separation / shoulder separation (catches bow-legged stances)
+    ankle_l = _find_bone_name(arm, ("Foot.L", "foot_l"))
+    ankle_r = _find_bone_name(arm, ("Foot.R", "foot_r"))
+    shld_l = _find_bone_name(arm, ("UpperArm.L", "upperarm_l"))
+    shld_r = _find_bone_name(arm, ("UpperArm.R", "upperarm_r"))
+    stance_ratio = 0.0
+    stance_ok = True
+    if ankle_l and ankle_r and shld_l and shld_r:
+        ax = abs((arm.matrix_world @ arm.data.bones[ankle_l].head_local).x - (arm.matrix_world @ arm.data.bones[ankle_r].head_local).x)
+        sx = abs((arm.matrix_world @ arm.data.bones[shld_l].head_local).x - (arm.matrix_world @ arm.data.bones[shld_r].head_local).x)
+        stance_ratio = ax / max(1e-4, sx)
+        stance_ok = stance_ratio <= 0.65
+        if not stance_ok:
+            issues.append(f"stance_ratio={stance_ratio:.2f} > 0.65 (bow-legged stance)")
+
+    # Elbow weight transition band width (catches smeared rubber-band ARMATURE_AUTO weights)
+    elbow_bands: dict[str, float] = {}
+    elbow_ok = True
+    if primary_body is not None:
+        mw = primary_body.matrix_world
+        for label, u_cands, l_cands in (
+            ("L", ("UpperArm.L", "upperarm_l"), ("LowerArm.L", "lowerarm_l")),
+            ("R", ("UpperArm.R", "upperarm_r"), ("LowerArm.R", "lowerarm_r")),
+        ):
+            u_bn = _find_bone_name(arm, u_cands)
+            l_bn = _find_bone_name(arm, l_cands)
+            if not u_bn or not l_bn:
+                continue
+            vu = primary_body.vertex_groups.get(u_bn)
+            vl = primary_body.vertex_groups.get(l_bn)
+            if not vu or not vl:
+                continue
+            p_sh = arm.matrix_world @ arm.data.bones[u_bn].head_local
+            p_wr = arm.matrix_world @ arm.data.bones[l_bn].tail_local
+            axis = (p_wr - p_sh)
+            if axis.length < 1e-4:
+                continue
+            axis.normalize()
+            projs: list[float] = []
+            iu, il = vu.index, vl.index
+            for v in primary_body.data.vertices:
+                wu = 0.0
+                wl = 0.0
+                for g in v.groups:
+                    if g.group == iu:
+                        wu = g.weight
+                    elif g.group == il:
+                        wl = g.weight
+                if wu > 0.08 and wl > 0.08:
+                    projs.append(float(((mw @ v.co) - p_sh).dot(axis)))
+            if projs:
+                band = max(projs) - min(projs)
+                elbow_bands[label] = _safe_float(band)
+                if band > 0.11:
+                    elbow_ok = False
+                    issues.append(f"elbow_weight_band_{label}={band:.3f}m > 0.11m (rubber-band elbow blend)")
+
+    # Sheath Z check (catches sheaths hanging down by knees/shins)
+    sheath_checks = []
+    sheath_ok = True
+    for o in objs:
+        if "sheath" in o.name.lower():
+            _, omax, ok = _world_aabb([o])
+            if ok:
+                ratio = float((omax.z - mins.z) / height_m)
+                s_pass = 0.42 <= ratio <= 0.72
+                if not s_pass:
+                    sheath_ok = False
+                    issues.append(f"{o.name} max_z/height={ratio:.2f} outside [0.42, 0.72]")
+                sheath_checks.append({"mesh": o.name, "max_z_ratio": _safe_float(ratio), "passed": s_pass})
+
+    passed = heads_ok and hand_ok and stance_ok and elbow_ok and sheath_ok
+    return {
+        "passed": passed,
+        "height_m": _safe_float(height_m),
+        "head_height_m": _safe_float(head_h),
+        "heads_tall": _safe_float(heads_tall),
+        "heads_ok": heads_ok,
+        "hand_to_head_ratio": _safe_float(hand_to_head_ratio),
+        "hand_ok": hand_ok,
+        "stance_ratio": _safe_float(stance_ratio),
+        "stance_ok": stance_ok,
+        "elbow_weight_band_m": elbow_bands,
+        "elbow_ok": elbow_ok,
+        "sheath_socket_check": sheath_checks,
+        "sheath_ok": sheath_ok,
+        "issues": issues,
+    }
+
+
 DISPATCH = {
     "session_status": handle_session_status,
     "scene_open": handle_scene_open,
@@ -813,6 +1062,7 @@ DISPATCH = {
     "check_clipping": handle_check_clipping,
     "inspect_foot_contact": handle_inspect_foot_contact,
     "inspect_weights": handle_inspect_weights,
+    "audit_character_rig": handle_audit_character_rig,
     "export_godot_glb": handle_export_godot_glb,
 }
 
