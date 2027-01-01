@@ -335,11 +335,12 @@ def build_and_skin_cape(
     shld_z = (landmarks["shld_L"].z + landmarks["shld_R"].z) * 0.5 + 0.025
     cols = 12
     rows = 12
-    half_w_top = 0.145
-    half_w_bot = 0.295
+    half_w_top = 0.104
+    half_w_bot = 0.245
     length = 0.88
+    max_clr = max(0.032, min(min_clearance_m, 0.036))
 
-    # Measure upper-back Y across the shoulder line so row 0 hugs the back/tunic (tucked under hood capelet hem)
+    # Measure upper-back Y across the shoulder blades so row 0 hugs the back cleanly between the arms
     top_y_by_col: list[float] = []
     for c in range(cols + 1):
         u = (c / cols) * 2.0 - 1.0
@@ -347,11 +348,13 @@ def build_and_skin_cape(
         hit, loc, _nrm, _ = surface_obj.closest_point_on_mesh(surface_inv @ Vector((x, 0.45, shld_z)))
         if hit:
             wloc = surface_mw @ loc
-            top_y_by_col.append(float(wloc.y) + 0.012)
+            top_y_by_col.append(float(wloc.y) + 0.017)
         else:
-            top_y_by_col.append(max(landmarks["shld_L"].y, landmarks["shld_R"].y) + 0.085)
+            top_y_by_col.append(max(landmarks["shld_L"].y, landmarks["shld_R"].y) + 0.089)
 
     back_y_anchor = max(top_y_by_col) if top_y_by_col else 0.11
+    body_inv = body_obj.matrix_world.inverted()
+    body_mw = body_obj.matrix_world
 
     bm = bmesh.new()
     uv_layer = bm.loops.layers.uv.new("UVMap")
@@ -359,24 +362,30 @@ def build_and_skin_cape(
     for r in range(rows + 1):
         v = r / rows
         row_list = []
-        hw = half_w_top + (half_w_bot - half_w_top) * (v ** 0.85)
+        # Delayed flare keeps upper cape strictly between deltoids/arms down past elbows
+        hw = half_w_top + (half_w_bot - half_w_top) * (v ** 1.65)
         z = shld_z - v * length
-        clr = 0.012 + (min_clearance_m - 0.012) * min(1.0, v / 0.28)
+        clr = 0.022 + (max_clr - 0.022) * min(1.0, v / 0.25)
         for c in range(cols + 1):
             u = (c / cols) * 2.0 - 1.0  # -1..+1
             x = u * hw
-            pleat = math.sin(u * math.pi * 3.0) * (0.004 + 0.018 * v)
-            curve_wrap = (u * u) * -0.018 * (1.0 - 0.5 * v)
+            pleat = math.sin(u * math.pi * 3.0) * (0.0035 + 0.014 * v)
+            # Gentle rearward wrap on outer shoulder edges so cape clears upper arms cleanly
+            curve_wrap = (u * u) * 0.010 * (1.0 - 0.6 * v)
             y_top = top_y_by_col[c]
-            base_y = y_top * (1.0 - v) + (back_y_anchor + 0.165) * v + math.sin(v * math.pi) * 0.028
+            base_y = y_top * (1.0 - v) + (back_y_anchor + 0.048) * v + math.sin(v * math.pi) * 0.010
             pt = Vector((x, base_y + pleat + curve_wrap, z))
 
-            # Guarantee outward clearance from surface mesh (tight at collar, roomy at hips/legs)
-            hit, loc, _nrm, _ = surface_obj.closest_point_on_mesh(surface_inv @ pt)
-            if hit:
-                wloc = surface_mw @ loc
-                if pt.y < wloc.y + clr:
-                    pt.y = wloc.y + clr
+            # Guarantee outward clearance from torso back without snapping to wide sleeves
+            for tgt_obj, tgt_inv, tgt_mw in (
+                (surface_obj, surface_inv, surface_mw),
+                (body_obj, body_inv, body_mw),
+            ):
+                hit, loc, _nrm, _ = tgt_obj.closest_point_on_mesh(tgt_inv @ Vector((max(-0.15, min(0.15, x)), pt.y, z)))
+                if hit:
+                    wloc = tgt_mw @ loc
+                    if abs(wloc.x) <= 0.17 and pt.y < wloc.y + clr:
+                        pt.y = wloc.y + clr
             row_list.append(bm.verts.new(pt))
         grid_verts.append(row_list)
 
@@ -443,8 +452,8 @@ def build_and_skin_cape(
             cf = col_pos - c0
 
             if r == 1:
-                vg_chest.add([vi], 0.55, "REPLACE")
-                rem = 0.45
+                vg_chest.add([vi], 0.35, "REPLACE")
+                rem = 0.65
                 raw = [
                     (f"Cape_{col_names[c0]}_01", (1.0 - cf) * rem),
                     (f"Cape_{col_names[c1]}_01", cf * rem),

@@ -402,7 +402,7 @@ def create_mpfb_heroic_rigged_base_with_assets(
         if old_name in eb:
             eb[old_name].name = new_name
 
-    # Add 3x4 Cape Bone Grid anchored flush to the upper back / shoulder blades
+    # Add 3x4 Cape Bone Grid anchored flush between the shoulder blades (hanging nearly vertically)
     if add_cape_bones and "UpperChest" in eb and "Shoulder.L" in eb and "Shoulder.R" in eb:
         sh_l = eb["UpperArm.L"].head.copy() if "UpperArm.L" in eb else Vector((0.15, 0.0, 1.24))
         sh_r = eb["UpperArm.R"].head.copy() if "UpperArm.R" in eb else Vector((-0.15, 0.0, 1.24))
@@ -412,10 +412,10 @@ def create_mpfb_heroic_rigged_base_with_assets(
             if abs(v.co.x) <= 0.14 and abs(v.co.z - shld_z) <= 0.05
         ]
         body_back_y = max(back_pts) if back_pts else max(sh_l.y, sh_r.y) + 0.06
-        back_y_top = body_back_y + 0.016
-        cape_cols = (("L", 0.125), ("C", 0.0), ("R", -0.125))
+        back_y_top = body_back_y + 0.018
+        cape_cols = (("L", 0.098), ("C", 0.0), ("R", -0.098))
         row_zs = [shld_z - i * 0.215 for i in range(5)]
-        row_ys = [back_y_top + i * 0.036 for i in range(5)]
+        row_ys = [back_y_top + i * 0.012 for i in range(5)]
         for col_name, cx in cape_cols:
             prev = "UpperChest"
             for ri in range(4):

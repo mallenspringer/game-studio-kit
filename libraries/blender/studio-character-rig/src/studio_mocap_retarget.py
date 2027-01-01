@@ -68,17 +68,17 @@ AXIAL_IDENTITY_BONES = {"Hips", "Spine", "Chest", "UpperChest", "Neck", "Head"}
 
 # Default JobTower clip mapping (target action name -> (source UAL action, in_place_y, cape_trail_deg))
 DEFAULT_CLIP_MAP: dict[str, tuple[str, bool, float]] = {
-    "idle_short": ("Idle_Loop", True, 2.0),
-    "walk": ("Walk_Loop", True, 6.0),
-    "run": ("Jog_Fwd_Loop", True, 14.0),
-    "battle_idle": ("Sword_Idle", True, 4.0),
-    "slash": ("Sword_Attack", True, 10.0),
-    "interact": ("Interact", True, 4.0),
-    "open_chest": ("PickUp_Table", True, 5.0),
-    "talk": ("Idle_Talking_Loop", True, 2.0),
-    "hit": ("Hit_Chest", True, 10.0),
-    "death": ("Death01", True, 16.0),
-    "cast": ("Spell_Simple_Shoot", True, 8.0),
+    "idle_short": ("Idle_Loop", True, 9.0),
+    "walk": ("Walk_Loop", True, 11.0),
+    "run": ("Jog_Fwd_Loop", True, 18.0),
+    "battle_idle": ("Sword_Idle", True, 10.5),
+    "slash": ("Sword_Attack", True, 14.0),
+    "interact": ("Interact", True, 10.0),
+    "open_chest": ("PickUp_Table", True, 11.0),
+    "talk": ("Idle_Talking_Loop", True, 9.0),
+    "hit": ("Hit_Chest", True, 14.0),
+    "death": ("Death01", True, 18.0),
+    "cast": ("Spell_Simple_Shoot", True, 12.0),
 }
 
 
@@ -109,13 +109,58 @@ def _reset_pose(arm_obj: bpy.types.Object) -> None:
 
 
 def _relax_cape(arm_obj: bpy.types.Object, trail_deg: float, wave_amp_deg: float, phase: float) -> None:
+    """Orient cape chains toward world vertical (-Z) plus a chest-lean clearance floor so the
+    cape drapes naturally at rest and ALWAYS clears the back, hips, and legs in motion."""
+    mw3 = arm_obj.matrix_world.to_3x3()
+    bpy.context.view_layer.update()
+    # Compute torso forward pitch & rear-skirt clearance angle so the cape stays strictly behind
+    # the back, flared tunic skirt, hips, and legs in run/battle/slash/idle_long
+    chest_lean_deg = 0.0
+    skirt_clr_deg = 0.0
+    pb_h = arm_obj.pose.bones.get("Hips")
+    pb_c = arm_obj.pose.bones.get("UpperChest") or arm_obj.pose.bones.get("Chest")
+    pb_cape_c = arm_obj.pose.bones.get("Cape_C_01")
+    if pb_h is not None and pb_c is not None:
+        h_pos = arm_obj.matrix_world @ pb_h.head
+        c_pos = arm_obj.matrix_world @ pb_c.head
+        v_sp = c_pos - h_pos
+        if v_sp.length > 1e-4:
+            # Character faces -Y; forward pitch has v_sp.y < 0
+            chest_lean_deg = math.degrees(math.atan2(-v_sp.y, max(1e-4, v_sp.z)))
+        if pb_cape_c is not None:
+            cp = arm_obj.matrix_world @ pb_cape_c.head
+            skirt_ext = 0.145 + 0.025 * min(1.0, max(0.0, chest_lean_deg - 8.0) / 14.0)
+            dy_back = (h_pos.y + skirt_ext) - cp.y
+            dz_down = max(0.05, cp.z - h_pos.z)
+            skirt_clr_deg = math.degrees(math.atan2(dy_back, dz_down))
+    eff_trail_deg = max(trail_deg, max(0.0, chest_lean_deg) + 16.0, skirt_clr_deg)
+    eff_trail_deg = min(52.0, eff_trail_deg)
+    target_dir = Vector((0.0, math.sin(math.radians(eff_trail_deg)), -math.cos(math.radians(eff_trail_deg)))).normalized()
     for cn in ("L", "C", "R"):
-        for ri in range(1, 5):
+        pb1 = arm_obj.pose.bones.get(f"Cape_{cn}_01")
+        if pb1 is not None:
+            pb1.rotation_mode = "QUATERNION"
+            bpy.context.view_layer.update()
+            cur_dir = (mw3 @ (pb1.tail - pb1.head))
+            if cur_dir.length > 1e-5:
+                q_delta_w = cur_dir.normalized().rotation_difference(target_dir)
+                q_cur_w = (mw3 @ pb1.matrix.to_3x3()).to_quaternion().normalized()
+                q_des_w = (q_delta_w @ q_cur_w).normalized()
+                q_rest_w = (mw3 @ pb1.bone.matrix_local.to_3x3()).to_quaternion().normalized()
+                par = pb1.parent
+                if par is not None:
+                    r_par_pose = (mw3 @ par.matrix.to_3x3()).to_quaternion().normalized()
+                    r_par_rest = (mw3 @ par.bone.matrix_local.to_3x3()).to_quaternion().normalized()
+                    r_inh = (r_par_pose @ r_par_rest.inverted() @ q_rest_w).normalized()
+                else:
+                    r_inh = q_rest_w
+                pb1.rotation_quaternion = (r_inh.inverted() @ q_des_w).normalized()
+        for ri in range(2, 5):
             pb = arm_obj.pose.bones.get(f"Cape_{cn}_{ri:02d}")
             if pb is None:
                 continue
             pb.rotation_mode = "QUATERNION"
-            ang = math.radians(trail_deg if ri == 1 else math.sin(phase - ri * 0.7) * wave_amp_deg * 0.45)
+            ang = math.radians(math.sin(phase - ri * 0.7) * wave_amp_deg * 0.45)
             rest_q = pb.bone.matrix_local.to_quaternion()
             q_world = Quaternion((1.0, 0.0, 0.0), ang)
             pb.rotation_quaternion = rest_q.inverted() @ q_world @ rest_q
@@ -301,9 +346,10 @@ def retarget_quaternius_clips(
             dpb_hip.location = local_loc
             hip_z_keys.append((f, delta_world.copy()))
 
-            # Subtle cape trail & wave
+            # Subtle cape trail & gentle wave (zero stiff board at rest)
             phase = ((f - f0) / n_frames) * math.tau * 2.0
-            _relax_cape(dst_arm, trail_deg=cape_trail_deg, wave_amp_deg=3.0, phase=phase)
+            wave_amp = 0.6 if cape_trail_deg == 0.0 else 1.5
+            _relax_cape(dst_arm, trail_deg=cape_trail_deg, wave_amp_deg=wave_amp, phase=phase)
 
             # Keyframe posed bones
             dst_f = 1 + (f - f0)
