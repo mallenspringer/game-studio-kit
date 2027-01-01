@@ -1,12 +1,12 @@
-"""Reusable plate-armor, helm, scarf, broadsword, scabbard & shield builders (Character Pipeline v3).
+"""Reusable plate-armor, helm, broadsword, scabbard & shield builders (Character Pipeline v3).
 
 Designed for armored tabletop miniature heroes (Warrior, Knight, Paladin, Dragoon, Dark Knight,
-Cleric) using torso-restricted BVHTree projection, crisp SUBSURF + SOLIDIFY bevel silhouettes,
+Cleric) using BVHTree ray-cast outward projection, crisp SUBSURF + SOLIDIFY bevel silhouettes,
 and Paintshop-compatible semantic mesh names:
   - Armor_Cuirass / Armor_Greaves / Armor_Vambraces / Spaulders_Armor / LeftShield_Round -> armor_pads
+  - ArmorStraps_Leather / GreaveStraps_Leather -> leather_boots
+  - GreaveBuckles_Trim / LeftShieldRim_Trim / BeltTrim_Buckles -> laces_trim
   - Headgear_Helm / Headgear_Horns -> headgear
-  - Cloak_Scarf -> cloak_hood
-  - LeftShieldRim_Trim -> laces_trim
 """
 
 from __future__ import annotations
@@ -16,9 +16,10 @@ import math
 import bmesh
 import bpy
 from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 
 from studio_cloth_tailor import _build_region_bvh, _skull_metrics
-from studio_garments import _add_beveled_box, transfer_body_weights
+from studio_garments import _add_beveled_box, _add_flat_strap_strip, transfer_body_weights
 
 
 def _make_armor_mat(
@@ -129,6 +130,41 @@ def _sweep_tapered_tube(
         bm.faces.new(rings[-1])
 
 
+def _build_torso_no_sleeves_bvh(surface_obj: bpy.types.Object, z_min: float = 0.62, z_max: float = 1.32) -> BVHTree | None:
+    """Build torso BVHTree including flared skirt (<= 0.24 m) while excluding wide sleeves (> 0.175 m above z=1.05)."""
+    deps = bpy.context.evaluated_depsgraph_get()
+    ev = surface_obj.evaluated_get(deps)
+    mw = ev.matrix_world
+    verts: list[Vector] = []
+    polys: list[tuple[int, ...]] = []
+    vmap: dict[int, int] = {}
+    mesh = ev.to_mesh()
+    try:
+        for poly in mesh.polygons:
+            if len(poly.vertices) < 3:
+                continue
+            fc = mw @ poly.center
+            if fc.z < z_min or fc.z > z_max:
+                continue
+            max_x = 0.175 if fc.z > 1.05 else (0.24 if fc.z < 0.88 else 0.185)
+            if abs(fc.x) > max_x:
+                continue
+            p_idx = []
+            for vi in poly.vertices:
+                nv = vmap.get(vi)
+                if nv is None:
+                    nv = len(verts)
+                    vmap[vi] = nv
+                    verts.append(mw @ mesh.vertices[vi].co)
+                p_idx.append(nv)
+            polys.append(tuple(p_idx))
+    finally:
+        ev.to_mesh_clear()
+    if not verts or not polys:
+        return None
+    return BVHTree.FromPolygons(verts, polys)
+
+
 def _torso_metrics(arm_obj: bpy.types.Object | None) -> dict[str, float]:
     if arm_obj is not None:
         eb = arm_obj.data.bones
@@ -149,158 +185,170 @@ def _torso_metrics(arm_obj: bpy.types.Object | None) -> dict[str, float]:
     return {"hips_z": 0.77, "chest_z": 0.99, "up_z": 1.12, "neck_z": 1.29, "shld_z": 1.21, "shld_x": 0.165}
 
 
+def _ray_torso(
+    bvh: BVHTree | None,
+    cx: float,
+    cy: float,
+    ang: float,
+    z: float,
+    off: float,
+    fallback_rx: float = 0.145,
+    fallback_ry: float = 0.115,
+) -> tuple[Vector, Vector]:
+    """Cast inward radial ray at angle `ang` (0=+X, pi/2=+Y back, 3pi/2=-Y front) onto torso BVHTree."""
+    d = Vector((math.cos(ang), math.sin(ang), 0.0)).normalized()
+    if bvh is not None:
+        origin = Vector((cx, cy, z)) + d * 0.42
+        loc, nrm, _fi, _dist = bvh.ray_cast(origin, -d, 0.42)
+        if loc is not None and nrm is not None:
+            n_out = nrm.normalized()
+            if n_out.dot(d) < 0.0:
+                n_out = -n_out
+            return loc + d * off, n_out
+        loc2, nrm2, _fi2, _d2 = bvh.find_nearest(Vector((cx, cy, z)) + d * 0.16)
+        if loc2 is not None and nrm2 is not None:
+            n_out = nrm2.normalized()
+            if n_out.dot(d) < 0.0:
+                n_out = -n_out
+            return loc2 + d * off, n_out
+    return Vector((cx + math.cos(ang) * (fallback_rx + off), cy + math.sin(ang) * (fallback_ry + off), z)), d
+
+
 def build_plate_cuirass(
     body_obj: bpy.types.Object,
     tunic_obj: bpy.types.Object | None,
     arm_obj: bpy.types.Object | None = None,
     name: str = "Armor_Cuirass",
-) -> tuple[bpy.types.Object, bpy.types.Object]:
-    """Sculpted steel breastplate, backplate, 3-lame waist faulds & hip tassets (torso-locked weights)."""
+) -> tuple[bpy.types.Object, bpy.types.Object, bpy.types.Object]:
+    """Two-piece front breastplate + rear backplate + 2 waist faulds + shoulder & side leather straps + buckles.
+
+    Returns `(cuirass_obj, straps_obj, trim_obj)`.
+    """
     tm = _torso_metrics(arm_obj)
     src = tunic_obj if tunic_obj is not None else body_obj
-    # Restrict BVHTree strictly to torso (never include wide sleeves!)
-    torso_bvh = _build_region_bvh(src, z_min=tm["hips_z"] - 0.16, z_max=tm["neck_z"] + 0.04, abs_x_max=0.165)
+    torso_bvh = _build_torso_no_sleeves_bvh(src, z_min=0.62, z_max=tm["neck_z"] + 0.04)
 
-    def _project(pt: Vector, clr: float, side_sign: float) -> Vector:
-        """Project ray-directionally outward from torso centerline so steel hugs gambeson cleanly."""
-        if torso_bvh is None:
-            return pt
-        center = Vector((0.0, 0.0, pt.z))
-        out_dir = Vector((pt.x, pt.y, 0.0))
-        if out_dir.length < 1e-4:
-            out_dir = Vector((0.0, side_sign, 0.0))
-        else:
-            out_dir.normalize()
-        # Query slightly outside expected chest/back surface
-        probe = Vector((pt.x * 1.15, side_sign * 0.22 if abs(pt.y) > 0.02 else pt.y, pt.z))
-        loc, nrm, _fi, _d = torso_bvh.find_nearest(probe)
-        if loc is not None and nrm is not None:
-            n_out = nrm.normalized()
-            if n_out.dot(out_dir) < 0.0:
-                n_out = -n_out
-            # Clamp lateral extent strictly clear of arm sockets
-            p_out = loc + n_out * clr
-            return p_out
-        return pt
+    # Compute torso centerline in XY from tunic vertices around waist
+    mw_s = src.matrix_world
+    w_pts = [mw_s @ v.co for v in src.data.vertices if abs((mw_s @ v.co).z - (tm["hips_z"] + 0.12)) < 0.08 and abs((mw_s @ v.co).x) < 0.18]
+    cx = (sum(p.x for p in w_pts) / len(w_pts)) if w_pts else 0.0
+    cy = (sum(p.y for p in w_pts) / len(w_pts)) if w_pts else 0.0
 
     bm = bmesh.new()
+    bm_straps = bmesh.new()
     bm_trim = bmesh.new()
 
-    z_bot = tm["hips_z"] + 0.045
-    z_top = tm["neck_z"] - 0.032
-    rows, cols = 12, 16
+    z_bot = tm["hips_z"] + 0.068
+    z_top = tm["neck_z"] - 0.055
+    rows, cols = 10, 14
 
-    # 1. Closed front + back cuirass shell with scalloped armholes and V-ridge sternum
-    ring_verts: list[list[bmesh.types.BMVert]] = []
-    for r in range(rows + 1):
-        v = r / rows  # 0=waist, 1=collar
-        z = z_bot + (z_top - z_bot) * v
-        # Taper waist cleanly, broaden across chest
-        chest_bulge = math.sin(min(1.0, v / 0.85) * math.pi) * 0.016
-        rx = 0.132 + 0.022 * (v ** 0.8) + chest_bulge * 0.55
-        # Scallop armhole clearance at upper sides (v > 0.55)
-        arm_pinch = max(0.0, (v - 0.55) / 0.45)
-        rx_eff = rx - arm_pinch * 0.036
-        ry_front = 0.105 + chest_bulge + (0.014 if v > 0.45 else 0.0)
-        ry_back = 0.098 + chest_bulge * 0.55
-        row_v: list[bmesh.types.BMVert] = []
-        for c in range(cols):
-            ang = (c / cols) * math.tau  # 0 = +X, pi/2 = +Y (back), 3pi/2 = -Y (front)
-            ca, sa = math.cos(ang), math.sin(ang)
-            side_y = sa
-            # Lower front/back dip subtly near neck for gorget scoop
-            z_mod = z
-            if v > 0.78:
-                dip = ((v - 0.78) / 0.22) * 0.018
-                z_mod -= dip * max(0.0, -sa) * 0.65
-            # Scallop deep under the arms (sides |ca| > 0.75) so shoulders swing freely
-            if v > 0.58 and abs(ca) > 0.72:
-                sc = ((abs(ca) - 0.72) / 0.28) * ((v - 0.58) / 0.42)
-                z_mod -= sc * 0.045
+    def _build_plate(ang_start_deg: float, ang_end_deg: float, is_front: bool) -> None:
+        grid: list[list[bmesh.types.BMVert]] = []
+        for r in range(rows + 1):
+            v = r / rows
+            z = z_bot + (z_top - z_bot) * v
+            lip = 0.0055 if (r == rows or r == 0) else 0.0
+            row_v: list[bmesh.types.BMVert] = []
+            for c in range(cols + 1):
+                u = c / cols
+                ang = math.radians(ang_start_deg + (ang_end_deg - ang_start_deg) * u)
+                center_u = abs(u - 0.5) * 2.0  # 0 at center, 1 at side edge
+                # Subtle front sternum V-keel ridge
+                keel = (max(0.0, 1.0 - center_u / 0.45) * math.sin(v * math.pi) * 0.014) if is_front else 0.0
+                # Slight neck scoop at top center
+                z_mod = z - (max(0.0, 1.0 - center_u / 0.65) * 0.018 * (1.0 if is_front else 0.4) if v > 0.78 else 0.0)
+                # Slightly flare chest plate outward over torso so tunic NEVER pokes through
+                off = 0.015 + lip + keel + (0.003 * math.sin(v * math.pi))
+                pt, _n = _ray_torso(torso_bvh, cx, cy, ang, z_mod, off)
+                row_v.append(bm.verts.new(pt))
+            grid.append(row_v)
+        for r in range(rows):
+            for c in range(cols):
+                bm.faces.new((grid[r][c], grid[r][c + 1], grid[r + 1][c + 1], grid[r + 1][c]))
 
-            ry = ry_back if sa >= 0.0 else ry_front
-            # Slight forward pectoral & central sternum V-keel ridge
-            keel = 0.0
-            if sa < -0.25:
-                center_prox = max(0.0, 1.0 - abs(ca) / 0.42)
-                chest_env = math.sin(v * math.pi)
-                keel = center_prox * chest_env * 0.016
-            # Rolled gorget lip at top rim
-            lip = 0.006 if r == rows else (0.003 if r == rows - 1 else 0.0)
+    # 1. Two separated plates leaving clean mid-axillary side openings for leather straps
+    _build_plate(-146.0, -34.0, is_front=True)   # Front breastplate (-Y)
+    _build_plate(34.0, 146.0, is_front=False)    # Rear backplate (+Y)
 
-            px = ca * (rx_eff + lip)
-            py = sa * (ry + lip) - keel
-            base_pt = Vector((px, py, z_mod))
-            clr = 0.0095 + lip + (0.006 if sa < -0.25 else 0.0)
-            p_proj = _project(base_pt, clr, 1.0 if side_y >= 0.0 else -1.0)
-            # Enforce crisp sternum ridge & never drift wide into UpperArm sockets
-            if sa < -0.25:
-                p_proj.y -= keel * 0.65
-            if v > 0.48:
-                max_x = tm["shld_x"] - 0.022
-                p_proj.x = max(-max_x, min(max_x, p_proj.x))
-            row_v.append(bm.verts.new(p_proj))
-        ring_verts.append(row_v)
-
-    for r in range(rows):
-        for c in range(cols):
-            cn = (c + 1) % cols
-            bm.faces.new((ring_verts[r][c], ring_verts[r][cn], ring_verts[r + 1][cn], ring_verts[r + 1][c]))
-
-    # 2. Three overlapping waist fauld lames (z = hips_z + 0.055 down to hips_z - 0.045)
-    for li in range(3):
-        zt = tm["hips_z"] + 0.062 - li * 0.036
-        zb = zt - 0.046
-        rad_x = 0.138 + li * 0.010
-        rad_y = 0.106 + li * 0.009
+    # 2. Two clean overlapping waist fauld lames ending cleanly above the tunic skirt flare
+    fauld_cols = 28
+    for li in range(2):
+        zt = tm["hips_z"] + 0.075 - li * 0.036
+        zb = zt - 0.044
         l_top: list[bmesh.types.BMVert] = []
         l_bot: list[bmesh.types.BMVert] = []
-        for c in range(cols):
-            ang = (c / cols) * math.tau
-            ca, sa = math.cos(ang), math.sin(ang)
-            pt_t = _project(Vector((ca * rad_x, sa * rad_y, zt)), 0.011 + li * 0.0025, 1.0 if sa >= 0 else -1.0)
-            pt_b = _project(Vector((ca * (rad_x + 0.008), sa * (rad_y + 0.008), zb)), 0.015 + li * 0.0035, 1.0 if sa >= 0 else -1.0)
+        for c in range(fauld_cols):
+            ang = (c / fauld_cols) * math.tau
+            pt_t, _ = _ray_torso(torso_bvh, cx, cy, ang, zt, 0.018 + li * 0.0035)
+            pt_b, _ = _ray_torso(torso_bvh, cx, cy, ang, zb, 0.024 + li * 0.0045)
             l_top.append(bm.verts.new(pt_t))
             l_bot.append(bm.verts.new(pt_b))
-        for c in range(cols):
-            cn = (c + 1) % cols
+        for c in range(fauld_cols):
+            cn = (c + 1) % fauld_cols
             bm.faces.new((l_bot[c], l_bot[cn], l_top[cn], l_top[c]))
 
-    # 3. Left & Right sculpted hip tassets + front armored tabard flap
-    tasset_z_top = tm["hips_z"] - 0.010
-    tasset_z_bot = tm["hips_z"] - 0.165
+    # 3. Over-the-shoulder leather linking straps + front brass buckles (2 straps)
     for sx in (-1.0, 1.0):
-        t_rows, t_cols = 4, 4
-        tgrid: list[list[bmesh.types.BMVert]] = []
-        for r in range(t_rows + 1):
-            tv = r / t_rows
-            z = tasset_z_top + (tasset_z_bot - tasset_z_top) * tv
-            row_v = []
-            for c in range(t_cols + 1):
-                tu = c / t_cols  # 0=front-side, 1=outer-hip
-                ang = sx * (0.28 + tu * 0.72)
-                x = sx * (0.095 + math.sin(abs(ang)) * 0.068 + tv * 0.022)
-                y = -math.cos(ang) * (0.118 + tv * 0.020)
-                pt = _project(Vector((x, y, z)), 0.018 + tv * 0.008, -1.0)
-                pt.x = x
-                pt.y = min(pt.y, y)
-                row_v.append(bm.verts.new(pt))
-            tgrid.append(row_v)
-        for r in range(t_rows):
-            for c in range(t_cols):
-                if sx > 0:
-                    bm.faces.new((tgrid[r][c], tgrid[r][c + 1], tgrid[r + 1][c + 1], tgrid[r + 1][c]))
-                else:
-                    bm.faces.new((tgrid[r][c], tgrid[r + 1][c], tgrid[r + 1][c + 1], tgrid[r][c + 1]))
+        sx_x = cx + sx * 0.086
+        pts_s: list[Vector] = []
+        nrms_s: list[Vector] = []
+        # Front upper breastplate -> collarbone crest -> rear upper backplate
+        steps = 12
+        for k in range(steps):
+            t = k / (steps - 1)
+            ang = math.radians(-112.0 if sx < 0 else -68.0) if t < 0.5 else math.radians(112.0 if sx < 0 else 68.0)
+            if t < 0.45:
+                u = t / 0.45
+                pz = (z_top - 0.035) + u * 0.055
+                pt, nrm = _ray_torso(torso_bvh, cx, cy, ang, pz, 0.022)
+                pt.x = sx_x
+            elif t > 0.55:
+                u = (t - 0.55) / 0.45
+                pz = (z_top + 0.020) - u * 0.055
+                pt, nrm = _ray_torso(torso_bvh, cx, cy, ang, pz, 0.022)
+                pt.x = sx_x
+            else:
+                # Over top of shoulder between front & back plates
+                u = (t - 0.45) / 0.10
+                p_f, _ = _ray_torso(torso_bvh, cx, cy, math.radians(-112.0 if sx < 0 else -68.0), z_top + 0.020, 0.022)
+                p_b, _ = _ray_torso(torso_bvh, cx, cy, math.radians(112.0 if sx < 0 else 68.0), z_top + 0.020, 0.022)
+                pt = p_f.lerp(p_b, u) + Vector((0.0, 0.0, 0.034))
+                pt.x = sx_x
+                nrm = Vector((0.0, 0.0, 1.0))
+            pts_s.append(pt)
+            nrms_s.append(nrm)
+        _add_flat_strap_strip(bm_straps, pts_s, nrms_s, width=0.028, thickness=0.006)
+        # Beveled brass buckle on front chest upper strap
+        b_pt = pts_s[1] + nrms_s[1] * 0.006
+        _add_beveled_box(bm_trim, b_pt, (0.034, 0.012, 0.026), bevel=0.003)
 
-    # Decorative front steel rivets along breastplate gorget & fauld rim
+    # 4. Side-torso leather buckle straps linking front & back plates (2 per side = 4 straps)
+    for sx, ang_f, ang_b in ((1.0, -34.0, 34.0), (-1.0, -146.0, 146.0)):
+        for z_strap in (tm["hips_z"] + 0.24, tm["hips_z"] + 0.14):
+            pts_side: list[Vector] = []
+            nrms_side: list[Vector] = []
+            for k in range(8):
+                t = k / 7.0
+                if sx > 0:
+                    ang = math.radians(ang_f + (ang_b - ang_f) * t)
+                else:
+                    # Wrap cleanly across -180/+180 (-146 -> -180/-180 -> -214 == 146)
+                    ang = math.radians(ang_f - 68.0 * t)
+                pt, nrm = _ray_torso(torso_bvh, cx, cy, ang, z_strap, 0.020)
+                pts_side.append(pt)
+                nrms_side.append(nrm)
+            _add_flat_strap_strip(bm_straps, pts_side, nrms_side, width=0.024, thickness=0.006)
+            mid_p = pts_side[len(pts_side) // 2] + nrms_side[len(nrms_side) // 2] * 0.006
+            _add_beveled_box(bm_trim, mid_p, (0.012, 0.030, 0.026), bevel=0.003)
+
+    # Subtle decorative front steel/brass rivets along breastplate rim & fauld
     for ix in range(-3, 4):
-        rx = ix * 0.032
-        loc_g = _project(Vector((rx, -0.11, z_top - 0.020)), 0.018, -1.0)
-        bmesh.ops.create_uvsphere(bm_trim, u_segments=6, v_segments=5, radius=0.0045, matrix=Matrix.Translation(loc_g))
+        ang = math.radians(-90.0 + ix * 12.0)
+        loc_g, _ = _ray_torso(torso_bvh, cx, cy, ang, z_top - 0.035, 0.026)
+        bmesh.ops.create_uvsphere(bm_trim, u_segments=6, v_segments=5, radius=0.0044, matrix=Matrix.Translation(loc_g))
     for ix in range(-2, 3):
-        rx = ix * 0.044
-        loc_f = _project(Vector((rx, -0.12, tm["hips_z"] + 0.030)), 0.021, -1.0)
+        ang = math.radians(-90.0 + ix * 18.0)
+        loc_f, _ = _ray_torso(torso_bvh, cx, cy, ang, tm["hips_z"] + 0.055, 0.026)
         bmesh.ops.create_uvsphere(bm_trim, u_segments=6, v_segments=5, radius=0.0042, matrix=Matrix.Translation(loc_f))
 
     bm.normal_update()
@@ -314,6 +362,15 @@ def build_plate_cuirass(
     _apply_subsurf_solidify(cuirass_obj, sub_levels=1, thickness=0.0055, offset=1.0)
     cuirass_obj.data.materials.append(_make_armor_mat("StudioSteelPlateMat", (0.58, 0.62, 0.68, 1.0), roughness=0.26, metallic=0.88))
 
+    straps_mesh = bpy.data.meshes.new("ArmorStraps_LeatherMesh")
+    bm_straps.to_mesh(straps_mesh)
+    bm_straps.free()
+    for p in straps_mesh.polygons:
+        p.use_smooth = True
+    straps_obj = bpy.data.objects.new("ArmorStraps_Leather", straps_mesh)
+    bpy.context.scene.collection.objects.link(straps_obj)
+    straps_obj.data.materials.append(_make_armor_mat("StudioLeatherStrapMat", (0.28, 0.20, 0.14, 1.0), roughness=0.58, metallic=0.0))
+
     trim_mesh = bpy.data.meshes.new(f"{name}RivetsMesh")
     bm_trim.to_mesh(trim_mesh)
     bm_trim.free()
@@ -323,139 +380,10 @@ def build_plate_cuirass(
     bpy.context.scene.collection.objects.link(trim_obj)
     trim_obj.data.materials.append(_make_armor_mat("StudioBrassTrimMat", (0.76, 0.62, 0.30, 1.0), roughness=0.30, metallic=0.90))
 
-    transfer_body_weights(cuirass_obj, body_obj, arm_obj, max_influences=4)
-    _restrict_weights_to_bones(cuirass_obj, ("Hips", "Spine", "Chest", "UpperChest"), "Chest")
-    transfer_body_weights(trim_obj, body_obj, arm_obj, max_influences=4)
-    _restrict_weights_to_bones(trim_obj, ("Hips", "Spine", "Chest", "UpperChest"), "Chest")
-    return cuirass_obj, trim_obj
-
-
-def build_draped_neck_scarf(
-    body_obj: bpy.types.Object,
-    cuirass_obj: bpy.types.Object | None,
-    arm_obj: bpy.types.Object | None = None,
-    name: str = "Cloak_Scarf",
-) -> tuple[bpy.types.Object, bpy.types.Object]:
-    """Thick folded 360-degree crimson neck scarf draping over cuirass gorget + twin cape clasps."""
-    tm = _torso_metrics(arm_obj)
-    body_bvh = _build_region_bvh(body_obj, z_min=tm["up_z"] - 0.04, z_max=tm["neck_z"] + 0.09, abs_x_max=0.19)
-    cuir_bvh = _build_region_bvh(cuirass_obj, z_min=tm["up_z"] - 0.02, z_max=tm["neck_z"] + 0.02, abs_x_max=0.18) if cuirass_obj else None
-
-    bm = bmesh.new()
-    cols = 24
-    rows = 8
-    z_top = tm["neck_z"] + 0.015
-    z_bot_base = tm["shld_z"] - 0.015
-
-    grid: list[list[bmesh.types.BMVert]] = []
-    for r in range(rows + 1):
-        v = r / rows  # 0=neck collar top, 1=lower draped fold over upper chest
-        row_v = []
-        for c in range(cols):
-            ang = (c / cols) * math.tau  # 3pi/2 = front (-Y), pi/2 = back (+Y)
-            ca, sa = math.cos(ang), math.sin(ang)
-            # Drape lower in the front V like the Warrior reference sprite
-            front_drop = max(0.0, -sa) * 0.058
-            back_drop = max(0.0, sa) * 0.008
-            z = z_top - v * (z_top - z_bot_base + front_drop + back_drop)
-            # Soft layered cloth bunching
-            fold = math.sin(v * math.pi * 3.0 + ang * 2.0) * 0.0065
-            rx = 0.068 + v * 0.092 + fold * 0.4
-            ry = 0.068 + v * 0.072 + (0.018 * v if sa < 0 else 0.010 * v) + fold
-            pt = Vector((ca * rx, sa * ry - 0.008, z))
-            best_pt = pt
-            for bvh in (cuir_bvh, body_bvh):
-                if bvh is None:
-                    continue
-                loc, nrm, _fi, _d = bvh.find_nearest(pt)
-                if loc is not None and nrm is not None:
-                    out_d = Vector((ca, sa, 0.20 * (1.0 - v))).normalized()
-                    n_out = nrm.normalized()
-                    if n_out.dot(out_d) < 0.0:
-                        n_out = -n_out
-                    cand = loc + n_out * (0.011 + 0.006 * math.sin(v * math.pi) + max(0.0, fold))
-                    # Push strictly outward from centerline
-                    if Vector((cand.x, cand.y, 0.0)).length > Vector((best_pt.x, best_pt.y, 0.0)).length:
-                        best_pt = cand
-            row_v.append(bm.verts.new(best_pt))
-        grid.append(row_v)
-
-    for r in range(rows):
-        for c in range(cols):
-            cn = (c + 1) % cols
-            bm.faces.new((grid[r][c], grid[r][cn], grid[r + 1][cn], grid[r + 1][c]))
-
-    bm.normal_update()
-    mesh = bpy.data.meshes.new(f"{name}Mesh")
-    bm.to_mesh(mesh)
-    bm.free()
-    for p in mesh.polygons:
-        p.use_smooth = True
-    scarf_obj = bpy.data.objects.new(name, mesh)
-    bpy.context.scene.collection.objects.link(scarf_obj)
-    _apply_subsurf_solidify(scarf_obj, sub_levels=1, thickness=0.0065, offset=1.0)
-    scarf_obj.data.materials.append(_make_armor_mat("StudioCrimsonClothMat", (0.58, 0.14, 0.16, 1.0), roughness=0.68, metallic=0.0))
-
-    # Smooth UpperChest -> Neck weighting so head turns never tear the scarf
-    scarf_obj.vertex_groups.clear()
-    vg_uc = scarf_obj.vertex_groups.new(name="UpperChest")
-    vg_nk = scarf_obj.vertex_groups.new(name="Neck")
-    for vert in scarf_obj.data.vertices:
-        wz = vert.co.z
-        t_nk = max(0.0, min(1.0, (wz - (tm["neck_z"] - 0.06)) / 0.075))
-        if t_nk > 0.01:
-            vg_nk.add([vert.index], t_nk, "REPLACE")
-        if 1.0 - t_nk > 0.01:
-            vg_uc.add([vert.index], 1.0 - t_nk, "REPLACE")
-    if arm_obj is not None:
-        scarf_obj.parent = arm_obj
-        amod = scarf_obj.modifiers.new("Armature", "ARMATURE")
-        amod.object = arm_obj
-
-    # Twin circular beveled steel cape-clasp medallions on front-upper collarbones
-    bm_c = bmesh.new()
-    scarf_bvh = _build_region_bvh(scarf_obj, z_min=tm["shld_z"] - 0.05, z_max=tm["neck_z"] + 0.02, abs_x_max=0.18)
-    for sx in (-1.0, 1.0):
-        probe = Vector((sx * 0.088, -0.14, tm["shld_z"] + 0.012))
-        if scarf_bvh is not None:
-            loc, nrm, _fi, _d = scarf_bvh.find_nearest(probe)
-            if loc is not None and nrm is not None:
-                n_out = nrm.normalized()
-                if n_out.y > 0.0:
-                    n_out = -n_out
-                pos = loc + n_out * 0.004
-                rot = Vector((0.0, 0.0, 1.0)).rotation_difference(n_out).to_matrix().to_4x4()
-            else:
-                pos = probe
-                rot = Matrix.Rotation(math.pi * 0.5, 4, "X")
-        else:
-            pos = probe
-            rot = Matrix.Rotation(math.pi * 0.5, 4, "X")
-        bmesh.ops.create_cone(
-            bm_c, cap_ends=True, cap_tris=False, segments=14,
-            radius1=0.019, radius2=0.015, depth=0.009,
-            matrix=Matrix.Translation(pos) @ rot,
-        )
-        bmesh.ops.create_uvsphere(
-            bm_c, u_segments=10, v_segments=6, radius=0.008,
-            matrix=Matrix.Translation(pos + (rot.to_3x3() @ Vector((0.0, 0.0, 0.005)))),
-        )
-    clasp_mesh = bpy.data.meshes.new("CapeClaspsMesh")
-    bm_c.to_mesh(clasp_mesh)
-    bm_c.free()
-    for p in clasp_mesh.polygons:
-        p.use_smooth = True
-    clasps_obj = bpy.data.objects.new("CapeClaspsTrim", clasp_mesh)
-    bpy.context.scene.collection.objects.link(clasps_obj)
-    clasps_obj.data.materials.append(_make_armor_mat("StudioSteelPlateMat", (0.58, 0.62, 0.68, 1.0), roughness=0.26, metallic=0.88))
-    if arm_obj is not None:
-        clasps_obj.parent = arm_obj
-        vgc = clasps_obj.vertex_groups.new(name="UpperChest")
-        vgc.add([v.index for v in clasps_obj.data.vertices], 1.0, "REPLACE")
-        amod = clasps_obj.modifiers.new("Armature", "ARMATURE")
-        amod.object = arm_obj
-
-    return scarf_obj, clasps_obj
+    for obj in (cuirass_obj, straps_obj, trim_obj):
+        transfer_body_weights(obj, body_obj, arm_obj, max_influences=4)
+        _restrict_weights_to_bones(obj, ("Hips", "Spine", "Chest", "UpperChest"), "Chest")
+    return cuirass_obj, straps_obj, trim_obj
 
 
 def build_layered_plate_pauldrons(
@@ -464,9 +392,9 @@ def build_layered_plate_pauldrons(
     arm_obj: bpy.types.Object | None = None,
     name: str = "Spaulders_Armor",
 ) -> bpy.types.Object:
-    """Heavy 3-lame overlapping domed medieval steel shoulder pauldrons clearing Cape_Cloak."""
+    """Heavy 3-lame overlapping domed medieval steel shoulder pauldrons ray-cast proud outside tunic sleeves."""
     tgt = support_obj if support_obj is not None else body_obj
-    sup_bvh = _build_region_bvh(tgt, z_min=1.08, z_max=1.35, abs_x_max=0.30)
+    sup_bvh = _build_region_bvh(tgt, z_min=1.00, z_max=1.35, abs_x_max=0.34)
     bm = bmesh.new()
 
     for sx, bn in ((1.0, "UpperArm.L"), (-1.0, "UpperArm.R")):
@@ -477,38 +405,36 @@ def build_layered_plate_pauldrons(
 
         # 3 bold overlapping domed steel lames (top cap -> mid lame -> lower deltoid guard)
         for plate_idx, (z_off, span_y, span_x, dz_drop, clr) in enumerate((
-            (0.052, 0.092, 0.078, 0.056, 0.014),
-            (0.016, 0.088, 0.086, 0.058, 0.011),
-            (-0.022, 0.076, 0.084, 0.052, 0.008),
+            (0.056, 0.095, 0.088, 0.056, 0.017),
+            (0.018, 0.090, 0.094, 0.058, 0.014),
+            (-0.022, 0.080, 0.092, 0.052, 0.012),
         )):
             rows, cols = 6, 12
             pgrid: list[list[bmesh.types.BMVert]] = []
             for r in range(rows + 1):
-                tv = r / rows  # 0=inner top, 1=outer flared edge
+                tv = r / rows
                 row_v = []
                 for c in range(cols + 1):
                     tu = (c / cols) * 2.0 - 1.0
-                    ang = tu * math.radians(66.0)
-                    y = sh.y + math.sin(ang) * span_y * (0.82 + 0.24 * tv)
-                    x = sh.x + sx * (-0.010 + tv * span_x * math.cos(ang * 0.45))
-                    # Raised lip ridge along outer bottom edge of each lame
+                    ang = tu * math.radians(68.0)
+                    y = sh.y + math.sin(ang) * span_y * (0.85 + 0.24 * tv)
+                    x = sh.x + sx * (-0.015 + tv * span_x * math.cos(ang * 0.42))
                     lip = 0.006 if r == rows else 0.0
                     z = sh.z + z_off - (tv ** 1.25) * dz_drop - (tu * tu) * 0.014
-                    pt = Vector((x + sx * lip, y, z))
+                    param_pt = Vector((x + sx * lip, y, z))
+                    # Ray-cast outward from shoulder joint center onto tunic sleeve to stay strictly proud!
+                    dir_out = param_pt - sh
+                    if dir_out.length < 1e-4:
+                        dir_out = Vector((sx * 0.8, 0.0, 0.6)).normalized()
+                    else:
+                        dir_out.normalize()
+                    pt = param_pt
                     if sup_bvh is not None:
-                        loc, nrm, _fi, _d = sup_bvh.find_nearest(pt)
-                        if loc is not None and nrm is not None:
-                            n_out = nrm.normalized()
-                            out_ref = Vector((sx * 0.72, math.sin(ang) * 0.30, 0.62)).normalized()
-                            if n_out.dot(out_ref) < 0.0:
-                                n_out = -n_out
-                            cand = loc + n_out * (clr + lip)
-                            # Keep outer domed volume proud of shoulder even where support ends
-                            if abs(cand.x) > abs(pt.x) or cand.z > pt.z:
-                                pt = cand
-                    # Keep rear edge strictly lateral (|x| >= 0.115) so Cape_Cloak clears with 0 overlap
-                    if y > sh.y + 0.03 and abs(pt.x) < 0.115:
-                        pt.x = sx * 0.115
+                        hit_loc, _n, _fi, _d = sup_bvh.ray_cast(sh + dir_out * 0.28, -dir_out, 0.28)
+                        if hit_loc is not None:
+                            min_r = (hit_loc - sh).length + clr + lip
+                            if (pt - sh).length < min_r:
+                                pt = sh + dir_out * min_r
                     row_v.append(bm.verts.new(pt))
                 pgrid.append(row_v)
             for r in range(rows):
@@ -539,102 +465,82 @@ def build_horned_spangenhelm(
     name_helm: str = "Headgear_Helm",
     name_horns: str = "Headgear_Horns",
 ) -> tuple[bpy.types.Object, bpy.types.Object]:
-    """Open-faced Nordic spangenhelm (crest ridge, brow V-peak, cheekguards, nape guard) + curved horns."""
+    """Open-faced Nordic spangenhelm ray-cast strictly outside cranial BVHTree + welded curved horns."""
     sk = _skull_metrics(body_obj, arm_obj)
     hc: Vector = sk["center"]  # type: ignore[assignment]
-    rx = max(0.078, float(sk["rx"]))
-    ry = max(0.090, float(sk["ry"]))
-    rz = max(0.098, float(sk["rz"]))
+    rx = max(0.080, float(sk["rx"]))
+    ry = max(0.092, float(sk["ry"]))
+    rz = max(0.100, float(sk["rz"]))
+    neck_z = float(sk["neck_z"])
     eye_z = float(sk["eye_z"])
     chin_z = float(sk["chin_z"])
 
-    # Tuck upper hair vertices strictly inside the helm dome so zero hair pokes through steel
-    if hair_obj is not None and hair_obj.data is not None:
-        inner_rx = rx + 0.002
-        inner_ry = ry + 0.002
-        inner_rz = rz * 0.88 + 0.002
-        for v in hair_obj.data.vertices:
-            if v.co.z > eye_z + 0.010:
-                dx = (v.co.x - hc.x) / inner_rx
-                dy = (v.co.y - hc.y) / inner_ry
-                dz = (v.co.z - hc.z) / inner_rz
-                d = math.sqrt(dx * dx + dy * dy + dz * dz)
-                if d > 0.86:
-                    s = 0.86 / d
-                    v.co.x = hc.x + (v.co.x - hc.x) * s
-                    v.co.y = hc.y + (v.co.y - hc.y) * s
-                    v.co.z = hc.z + (v.co.z - hc.z) * s
-        hair_obj.data.update()
+    skull_bvh = _build_region_bvh(body_obj, z_min=neck_z + 0.02, z_max=hc.z + rz + 0.06, abs_x_max=0.115)
 
-    # Helm shell dimensions (+20 mm skull clearance)
-    h_rx = rx + 0.021
-    h_ry = ry + 0.022
-    h_rz = rz * 0.96 + 0.020
-    brow_z = eye_z + 0.044
+    h_rx = rx + 0.026
+    h_ry = ry + 0.028
+    h_rz = rz * 0.98 + 0.026
+    brow_z = eye_z + 0.036
 
     bm = bmesh.new()
-    rows, cols = 10, 28
+    rows, cols = 12, 32
     rings: list[list[bmesh.types.BMVert]] = []
     for r in range(rows + 1):
-        v = r / rows  # 0=rim/brow/nape, 1=crown peak
+        v = r / rows
         lat = v * math.pi * 0.49
         ring: list[bmesh.types.BMVert] = []
         for c in range(cols):
-            ang = (c / cols) * math.tau  # 0=+X, pi/2=+Y (back), 3pi/2=-Y (front)
+            ang = (c / cols) * math.tau
             ca, sa = math.cos(ang), math.sin(ang)
             cl, sl = math.cos(lat), math.sin(lat)
 
-            # Lower rim contour: open face with subtle V-brow over nose, angled cheekguards, flared nape guard
             base_z = brow_z
             flare = 0.0
             if sa < -0.25:
-                # Front face opening: gentle central nasal V-peak leaving eyes 100% open & readable
                 front_t = max(0.0, -sa - 0.25) / 0.75
-                base_z = brow_z + 0.006 * (1.0 - front_t) - 0.008 * (front_t ** 2.0)
+                base_z = brow_z + 0.006 * (1.0 - front_t) - 0.009 * (front_t ** 2.0)
             elif abs(ca) > 0.65 and sa < 0.35:
-                # Side cheekguards hugging jawline sides
                 chk = ((abs(ca) - 0.65) / 0.35) * (1.0 - max(0.0, sa) / 0.35)
-                base_z = brow_z - chk * (brow_z - chin_z - 0.012)
-                flare = chk * 0.008
+                base_z = brow_z - chk * (brow_z - chin_z - 0.010)
+                flare = chk * 0.009
             elif sa >= 0.25:
-                # Rear curved neck/nape guard (smooth curve, no duckbill flare)
                 bk = (sa - 0.25) / 0.75
-                base_z = brow_z - bk * 0.088
-                flare = bk * 0.010
+                base_z = brow_z - bk * 0.082
+                flare = bk * 0.008
 
             z_dome = hc.z + sl * h_rz + (0.016 * (1.0 - v) if r == 0 else 0.0)
             z = base_z * ((1.0 - v) ** 1.35) + z_dome * (1.0 - (1.0 - v) ** 1.35)
-
-            # Central fore-to-aft steel crest ridge
             crest = max(0.0, 1.0 - abs(ca) / 0.16) * (0.012 * math.sin(v * math.pi * 0.85))
-            # Thickened brow band at r == 0..1
-            band = 0.0065 if r <= 1 else 0.0
+            band = 0.006 if r <= 1 else 0.0
 
-            x = hc.x + ca * cl * (h_rx + band + flare * (1.0 - v))
-            y = hc.y + sa * cl * (h_ry + band + flare * (1.0 - v))
-            z += crest
-            ring.append(bm.verts.new(Vector((x, y, z))))
+            pt = Vector((
+                hc.x + ca * cl * (h_rx + band + flare * (1.0 - v)),
+                hc.y + sa * cl * (h_ry + band + flare * (1.0 - v)),
+                z + crest,
+            ))
+
+            # Enforce strict +24 mm cranial clearance over EVERY skull vertex so ZERO skin pokes through!
+            if skull_bvh is not None:
+                d_out = pt - hc
+                if d_out.length > 1e-4:
+                    d_out.normalize()
+                    hit_loc, _n, _fi, _d = skull_bvh.ray_cast(hc + d_out * 0.26, -d_out, 0.26)
+                    if hit_loc is not None:
+                        req_clr = 0.014 if (abs(ca) > 0.65 and sa < 0.35 and v < 0.35) else 0.024
+                        min_r = (hit_loc - hc).length + req_clr + band + crest * 0.5
+                        if (pt - hc).length < min_r:
+                            pt = hc + d_out * min_r
+            ring.append(bm.verts.new(pt))
         rings.append(ring)
 
     for r in range(rows):
         for c in range(cols):
             cn = (c + 1) % cols
             bm.faces.new((rings[r][c], rings[r][cn], rings[r + 1][cn], rings[r + 1][c]))
-    # Cap crown apex cleanly
-    apex = bm.verts.new(Vector((hc.x, hc.y, hc.z + h_rz + 0.010)))
+    apex = bm.verts.new(Vector((hc.x, hc.y, hc.z + h_rz + 0.026)))
     for c in range(cols):
         cn = (c + 1) % cols
         bm.faces.new((rings[-1][c], rings[-1][cn], apex))
-
-    # Horn mounting collar sockets on helm temples
-    for sx in (-1.0, 1.0):
-        sock_pos = Vector((hc.x + sx * (h_rx * 0.94), hc.y - 0.014, brow_z + 0.056))
-        rot = Vector((0.0, 0.0, 1.0)).rotation_difference(Vector((sx * 0.95, -0.18, 0.24)).normalized()).to_matrix().to_4x4()
-        bmesh.ops.create_cone(
-            bm, cap_ends=True, cap_tris=False, segments=12,
-            radius1=0.024, radius2=0.019, depth=0.020,
-            matrix=Matrix.Translation(sock_pos) @ rot,
-        )
 
     bm.normal_update()
     helm_mesh = bpy.data.meshes.new(f"{name_helm}Mesh")
@@ -645,20 +551,54 @@ def build_horned_spangenhelm(
     helm_obj = bpy.data.objects.new(name_helm, helm_mesh)
     bpy.context.scene.collection.objects.link(helm_obj)
     _apply_subsurf_solidify(helm_obj, sub_levels=1, thickness=0.0055, offset=1.0)
-    helm_obj.data.materials.append(_make_armor_mat("StudioSteelPlateMat", (0.58, 0.62, 0.68, 1.0), roughness=0.26, metallic=0.88))
 
-    # Pair of upward-and-forward-curving Nordic bone horns
+    # Welded horn sockets & curved bone horns anchored directly into finished steel shell
+    bpy.context.view_layer.update()
+    helm_bvh = _build_region_bvh(helm_obj, z_min=brow_z, z_max=hc.z + h_rz + 0.06, abs_x_max=0.20)
+    bm_helm = bmesh.new()
+    bm_helm.from_mesh(helm_obj.data)
     bm_h = bmesh.new()
+
     for sx in (-1.0, 1.0):
+        probe_o = Vector((hc.x + sx * 0.30, hc.y - 0.008, brow_z + 0.056))
+        ray_d = Vector((-sx, 0.0, 0.0))
+        hit_loc, hit_nrm = None, None
+        if helm_bvh is not None:
+            hit_loc, hit_nrm, _fi, _d = helm_bvh.ray_cast(probe_o, ray_d, 0.30)
+        if hit_loc is not None and hit_nrm is not None:
+            n_out = hit_nrm.normalized()
+            if n_out.x * sx < 0.0:
+                n_out = -n_out
+            p_socket = hit_loc - n_out * 0.008
+        else:
+            n_out = Vector((sx * 0.94, -0.14, 0.28)).normalized()
+            p_socket = Vector((hc.x + sx * h_rx * 0.92, hc.y - 0.010, brow_z + 0.056))
+
+        rot = Vector((0.0, 0.0, 1.0)).rotation_difference(n_out).to_matrix().to_4x4()
+        bmesh.ops.create_cone(
+            bm_helm, cap_ends=True, cap_tris=False, segments=14,
+            radius1=0.025, radius2=0.020, depth=0.026,
+            matrix=Matrix.Translation(p_socket + n_out * 0.008) @ rot,
+        )
+
+        # Start horn 10 mm INSIDE collar socket so zero floating gap is ever possible!
+        h_base = p_socket - n_out * 0.004
         ctrl = [
-            Vector((hc.x + sx * (h_rx * 0.92), hc.y - 0.014, brow_z + 0.055)),
-            Vector((hc.x + sx * (h_rx + 0.044), hc.y - 0.022, brow_z + 0.068)),
-            Vector((hc.x + sx * (h_rx + 0.066), hc.y - 0.040, brow_z + 0.118)),
-            Vector((hc.x + sx * (h_rx + 0.040), hc.y - 0.052, hc.z + h_rz + 0.068)),
+            h_base,
+            h_base + Vector((sx * 0.056, -0.012, 0.014)),
+            h_base + Vector((sx * 0.088, -0.032, 0.066)),
+            h_base + Vector((sx * 0.062, -0.044, 0.132)),
         ]
         spine = _catmull_rom(ctrl, samples=16)
         radii = [0.020 * ((1.0 - (i / 15.0) * 0.88) ** 0.85) for i in range(16)]
         _sweep_tapered_tube(bm_h, spine, radii, segs=12, cap_base=True, cap_tip=True)
+
+    bm_helm.normal_update()
+    bm_helm.to_mesh(helm_obj.data)
+    bm_helm.free()
+    for p in helm_obj.data.polygons:
+        p.use_smooth = True
+    helm_obj.data.materials.append(_make_armor_mat("StudioSteelPlateMat", (0.58, 0.62, 0.68, 1.0), roughness=0.26, metallic=0.88))
 
     bm_h.normal_update()
     horns_mesh = bpy.data.meshes.new(f"{name_horns}Mesh")
@@ -670,7 +610,6 @@ def build_horned_spangenhelm(
     bpy.context.scene.collection.objects.link(horns_obj)
     horns_obj.data.materials.append(_make_armor_mat("StudioBoneHornMat", (0.78, 0.72, 0.58, 1.0), roughness=0.44, metallic=0.0))
 
-    # Weight both 100% to Head
     if arm_obj is not None and "Head" in arm_obj.data.bones:
         for obj in (helm_obj, horns_obj):
             obj.vertex_groups.clear()
@@ -711,7 +650,7 @@ def build_plate_vambraces(
         rows, cols = 6, 12
         rings: list[list[bmesh.types.BMVert]] = []
         for r in range(rows + 1):
-            t = 0.24 + (r / rows) * 0.66  # mid-forearm to wrist
+            t = 0.24 + (r / rows) * 0.66
             c_pt = p0 + axis * (t * length)
             lip = 0.0045 if (r == 0 or r == rows) else 0.0
             ring = []
@@ -755,14 +694,22 @@ def build_plate_greaves_and_kneecops(
     boots_obj: bpy.types.Object | None,
     arm_obj: bpy.types.Object | None = None,
     name: str = "Armor_Greaves",
-) -> bpy.types.Object:
-    """Conformal steel shin greaves + diamond-ridged poleyn kneecops."""
+    trousers_obj: bpy.types.Object | None = None,
+) -> tuple[bpy.types.Object, bpy.types.Object, bpy.types.Object]:
+    """Conformal steel shin greaves, tightly seated kneecops, and rear ankle + calf retention straps.
+
+    Returns `(greaves_obj, greave_straps_obj, greave_buckles_obj)`.
+    """
     bm = bmesh.new()
-    src = boots_obj if boots_obj is not None else body_obj
-    mw = src.matrix_world
-    inv = mw.inverted()
-    b_mw = body_obj.matrix_world
-    b_inv = b_mw.inverted()
+    bm_straps = bmesh.new()
+    bm_buckles = bmesh.new()
+
+    src_boot = boots_obj if boots_obj is not None else body_obj
+    mw_b = src_boot.matrix_world
+    inv_b = mw_b.inverted()
+    src_leg = trousers_obj if trousers_obj is not None else body_obj
+    mw_l = src_leg.matrix_world
+    inv_l = mw_l.inverted()
 
     for sx, sfx in ((1.0, "L"), (-1.0, "R")):
         if arm_obj is not None and f"LowerLeg.{sfx}" in arm_obj.data.bones:
@@ -784,19 +731,19 @@ def build_plate_greaves_and_kneecops(
             lip = 0.004 if (r == 0 or r == rows) else 0.0
             row_v = []
             for c in range(cols + 1):
-                tu = (c / cols) * 2.0 - 1.0  # -1..+1 around front (-Y)
+                tu = (c / cols) * 2.0 - 1.0
                 ang = tu * math.radians(102.0)
                 dx, dy = math.sin(ang), -math.cos(ang)
                 probe = Vector((cx + dx * 0.11, cy + dy * 0.11, z))
-                tgt_o, t_mw, t_inv = (src, mw, inv) if z < 0.345 else (body_obj, b_mw, b_inv)
+                tgt_o, t_mw, t_inv = (src_boot, mw_b, inv_b) if z < 0.345 else (src_leg, mw_l, inv_l)
                 hit, loc, nrm, _ = tgt_o.closest_point_on_mesh(t_inv @ probe)
                 if hit and abs((t_mw @ loc).z - z) < 0.05:
                     wloc = t_mw @ loc
                     wnrm = (t_mw.to_3x3() @ nrm).normalized()
                     if wnrm.dot(Vector((dx, dy, 0.0))) < 0.0:
                         wnrm = -wnrm
-                    keel = max(0.0, 1.0 - abs(tu) / 0.28) * 0.009
-                    pt = wloc + wnrm * (0.0065 + lip + keel)
+                    keel = max(0.0, 1.0 - abs(tu) / 0.28) * 0.008
+                    pt = wloc + wnrm * (0.006 + lip + keel)
                 else:
                     pt = Vector((cx + dx * (0.056 + lip), cy + dy * (0.056 + lip), z))
                 row_v.append(bm.verts.new(pt))
@@ -805,20 +752,29 @@ def build_plate_greaves_and_kneecops(
             for c in range(cols):
                 bm.faces.new((grid[r][c], grid[r][c + 1], grid[r + 1][c + 1], grid[r + 1][c]))
 
-        # 2. Diamond-ridged poleyn kneecop centered on LowerLeg head
+        # 2. Tightly seated diamond-ridged poleyn kneecop projected onto knee surface
         k_rows, k_cols = 5, 7
         kgrid: list[list[bmesh.types.BMVert]] = []
         for r in range(k_rows + 1):
-            tv = (r / k_rows) * 2.0 - 1.0  # -1=bottom, +1=top
+            tv = (r / k_rows) * 2.0 - 1.0
             row_v = []
             for c in range(k_cols + 1):
-                tu = (c / k_cols) * 2.0 - 1.0  # -1=inner, +1=outer wing
-                x = knee_p.x + sx * tu * (0.054 + (0.012 if tu > 0.3 else 0.0))
-                z = knee_p.z + tv * 0.048
-                dome = max(0.0, 1.0 - 0.55 * (tu * tu + tv * tv))
-                ridge = max(0.0, 1.0 - abs(tu) / 0.30) * 0.010
-                y = knee_p.y - 0.052 - dome * 0.018 - ridge
-                row_v.append(bm.verts.new(Vector((x, y, z))))
+                tu = (c / k_cols) * 2.0 - 1.0
+                ang = tu * math.radians(66.0)
+                dx, dy = math.sin(ang), -math.cos(ang)
+                z = knee_p.z + tv * 0.044
+                probe = Vector((knee_p.x + dx * 0.14, knee_p.y + dy * 0.14, z))
+                hit, loc, nrm, _ = src_leg.closest_point_on_mesh(inv_l @ probe)
+                ridge = max(0.0, 1.0 - abs(tu) / 0.28) * 0.009
+                if hit and abs((mw_l @ loc).z - z) < 0.05:
+                    wloc = mw_l @ loc
+                    wnrm = (mw_l.to_3x3() @ nrm).normalized()
+                    if wnrm.dot(Vector((dx, dy, 0.0))) < 0.0:
+                        wnrm = -wnrm
+                    pt = wloc + wnrm * (0.009 + ridge)
+                else:
+                    pt = Vector((knee_p.x + dx * (0.054 + ridge), knee_p.y + dy * (0.054 + ridge), z))
+                row_v.append(bm.verts.new(pt))
             kgrid.append(row_v)
         for r in range(k_rows):
             for c in range(k_cols):
@@ -827,38 +783,86 @@ def build_plate_greaves_and_kneecops(
                 else:
                     bm.faces.new((kgrid[r][c], kgrid[r + 1][c], kgrid[r + 1][c + 1], kgrid[r][c + 1]))
 
+        # 3. Rear leather retention straps at ankle and upper calf + outer brass buckle
+        for z_strap in (ankle_p.z + 0.055, knee_p.z - 0.085):
+            tv = max(0.0, min(1.0, (z_strap - ankle_p.z) / max(0.05, knee_p.z - ankle_p.z)))
+            cx = ankle_p.x * (1.0 - tv) + knee_p.x * tv
+            cy = ankle_p.y * (1.0 - tv) + knee_p.y * tv
+            tgt_o, t_mw, t_inv = (src_boot, mw_b, inv_b) if z_strap < 0.345 else (src_leg, mw_l, inv_l)
+            pts_st: list[Vector] = []
+            nrms_st: list[Vector] = []
+            for k in range(13):
+                u = k / 12.0
+                # Sweep cleanly around back (+Y, 180 deg) from inner (-102 deg) to outer (+102 deg)
+                ang = math.radians(102.0 + u * 156.0)
+                dx, dy = math.sin(ang), -math.cos(ang)
+                probe = Vector((cx + dx * 0.12, cy + dy * 0.12, z_strap))
+                hit, loc, nrm, _ = tgt_o.closest_point_on_mesh(t_inv @ probe)
+                if hit and abs((t_mw @ loc).z - z_strap) < 0.05:
+                    wloc = t_mw @ loc
+                    wnrm = (t_mw.to_3x3() @ nrm).normalized()
+                    if wnrm.dot(Vector((dx, dy, 0.0))) < 0.0:
+                        wnrm = -wnrm
+                    pts_st.append(wloc + wnrm * 0.006)
+                    nrms_st.append(wnrm)
+                else:
+                    pts_st.append(Vector((cx + dx * 0.058, cy + dy * 0.058, z_strap)))
+                    nrms_st.append(Vector((dx, dy, 0.0)).normalized())
+            _add_flat_strap_strip(bm_straps, pts_st, nrms_st, width=0.022, thickness=0.0055)
+            # Small outer brass buckle near the lateral edge
+            b_idx = 1 if sx > 0 else (len(pts_st) - 2)
+            _add_beveled_box(bm_buckles, pts_st[b_idx] + nrms_st[b_idx] * 0.005, (0.010, 0.022, 0.024), bevel=0.0025)
+
     bm.normal_update()
     mesh = bpy.data.meshes.new(f"{name}Mesh")
     bm.to_mesh(mesh)
     bm.free()
     for p in mesh.polygons:
         p.use_smooth = True
-    obj = bpy.data.objects.new(name, mesh)
-    bpy.context.scene.collection.objects.link(obj)
-    _apply_subsurf_solidify(obj, sub_levels=1, thickness=0.0045, offset=1.0)
-    obj.data.materials.append(_make_armor_mat("StudioSteelPlateMat", (0.58, 0.62, 0.68, 1.0), roughness=0.26, metallic=0.88))
-    transfer_body_weights(obj, body_obj, arm_obj, max_influences=4)
-    return obj
+    greaves_obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(greaves_obj)
+    _apply_subsurf_solidify(greaves_obj, sub_levels=1, thickness=0.0045, offset=1.0)
+    greaves_obj.data.materials.append(_make_armor_mat("StudioSteelPlateMat", (0.58, 0.62, 0.68, 1.0), roughness=0.26, metallic=0.88))
+
+    st_mesh = bpy.data.meshes.new("GreaveStraps_LeatherMesh")
+    bm_straps.to_mesh(st_mesh)
+    bm_straps.free()
+    for p in st_mesh.polygons:
+        p.use_smooth = True
+    straps_obj = bpy.data.objects.new("GreaveStraps_Leather", st_mesh)
+    bpy.context.scene.collection.objects.link(straps_obj)
+    straps_obj.data.materials.append(_make_armor_mat("StudioLeatherStrapMat", (0.28, 0.20, 0.14, 1.0), roughness=0.58, metallic=0.0))
+
+    bk_mesh = bpy.data.meshes.new("GreaveBuckles_TrimMesh")
+    bm_buckles.to_mesh(bk_mesh)
+    bm_buckles.free()
+    for p in bk_mesh.polygons:
+        p.use_smooth = True
+    buckles_obj = bpy.data.objects.new("GreaveBuckles_Trim", bk_mesh)
+    bpy.context.scene.collection.objects.link(buckles_obj)
+    buckles_obj.data.materials.append(_make_armor_mat("StudioBrassTrimMat", (0.76, 0.62, 0.30, 1.0), roughness=0.30, metallic=0.90))
+
+    transfer_body_weights(greaves_obj, body_obj, arm_obj, max_influences=4)
+    for o in (straps_obj, buckles_obj):
+        transfer_body_weights(o, body_obj, arm_obj, max_influences=4)
+        _restrict_weights_to_bones(o, ("LowerLeg.L", "LowerLeg.R"), "LowerLeg.R")
+    return greaves_obj, straps_obj, buckles_obj
 
 
 def build_broadsword_mesh(name: str = "RightBroadswordMesh") -> bpy.types.Mesh:
     """Fullered double-edged broadsword aligned with WeaponSocket +Y (~0.85 m total length)."""
     bm = bmesh.new()
-    # Leather-wrapped grip centered at origin along Y
     bmesh.ops.create_cone(
         bm, cap_ends=True, cap_tris=False, segments=10,
         radius1=0.013, radius2=0.012, depth=0.130,
         matrix=Matrix.Rotation(math.pi * 0.5, 4, "X"),
     )
-    # Faceted wheel pommel
     bmesh.ops.create_cone(
         bm, cap_ends=True, cap_tris=False, segments=12,
         radius1=0.025, radius2=0.025, depth=0.018,
         matrix=Matrix.Translation((0.0, -0.082, 0.0)) @ Matrix.Rotation(math.pi * 0.5, 4, "Y"),
     )
-    # Wide beveled brass/steel crossguard
     _add_beveled_box(bm, Vector((0.0, 0.070, 0.0)), (0.026, 0.018, 0.175), bevel=0.004)
-    # Tapered diamond cross-section broadsword blade (+0.075 .. +0.74 Y)
     secs = [
         (0.076, 0.011, 0.036),
         (0.320, 0.0095, 0.033),
@@ -891,7 +895,6 @@ def build_broadsword_mesh(name: str = "RightBroadswordMesh") -> bpy.types.Mesh:
 def build_broadsword_scabbard_mesh(name: str = "RightScabbardMesh") -> bpy.types.Mesh:
     """Tapered broadsword scabbard aligned with SheathSocket +Y (stays well clear of floor)."""
     bm = bmesh.new()
-    # Scabbard body (+0.0 .. +0.52 Y)
     secs = [
         (-0.02, 0.016, 0.044),
         (0.24, 0.014, 0.038),
@@ -912,7 +915,6 @@ def build_broadsword_scabbard_mesh(name: str = "RightScabbardMesh") -> bpy.types
             bm.faces.new((rings[i][j], rings[i][jn], rings[i + 1][jn], rings[i + 1][j]))
     bm.faces.new(list(reversed(rings[0])))
     bm.faces.new(rings[-1])
-    # Crossguard + sheathed grip + pommel protruding upward (-Y)
     _add_beveled_box(bm, Vector((0.0, -0.028, 0.0)), (0.024, 0.016, 0.145), bevel=0.003)
     bmesh.ops.create_cone(
         bm, cap_ends=True, cap_tris=False, segments=8,
@@ -941,7 +943,6 @@ def build_round_shield_meshes(
     bm_rim = bmesh.new()
 
     segs = 28
-    # Shield face points along +X (outward from left forearm) so it guards left-front cleanly
     offset = Vector((0.042, 0.065, 0.0))
     front_ring = []
     back_ring = []
@@ -957,11 +958,9 @@ def build_round_shield_meshes(
         bm_body.faces.new((center_f, front_ring[i], front_ring[inext]))
         bm_body.faces.new((center_b, back_ring[inext], back_ring[i]))
         bm_body.faces.new((front_ring[i], back_ring[i], back_ring[inext], front_ring[inext]))
-    # Grip bar behind shield connecting back into WeaponSocket origin
     _add_beveled_box(bm_body, Vector((0.014, 0.0, 0.0)), (0.044, 0.032, 0.024), bevel=0.004)
     _add_beveled_box(bm_body, Vector((0.026, 0.095, 0.0)), (0.018, 0.028, 0.145), bevel=0.003)
 
-    # Steel outer rim ring (torus-like extruded band)
     r_in = radius - 0.016
     r_out = radius + 0.010
     rf_i, rf_o, rb_i, rb_o = [], [], [], []
@@ -978,12 +977,10 @@ def build_round_shield_meshes(
         bm_rim.faces.new((rf_o[i], rb_o[i], rb_o[inext], rf_o[inext]))
         bm_rim.faces.new((rb_o[i], rb_i[i], rb_i[inext], rb_o[inext]))
         bm_rim.faces.new((rb_i[i], rf_i[i], rf_i[inext], rb_i[inext]))
-    # 12 embossed rim rivets
     for i in range(12):
         ang = (i / 12.0) * math.tau
         rp = offset + Vector((0.028, math.cos(ang) * (radius - 0.004), math.sin(ang) * (radius - 0.004)))
         bmesh.ops.create_uvsphere(bm_rim, u_segments=6, v_segments=5, radius=0.0065, matrix=Matrix.Translation(rp))
-    # Central domed steel boss (umbo) + 6 collar rivets
     bmesh.ops.create_uvsphere(
         bm_rim, u_segments=14, v_segments=10, radius=0.056,
         matrix=Matrix.Translation(offset + Vector((0.030, 0.0, 0.0))) @ Matrix.Diagonal((0.58, 1.0, 1.0, 1.0)),

@@ -525,6 +525,8 @@ def build_belt_and_pouches(
     arm_obj: bpy.types.Object | None = None,
     return_trim: bool = False,
     tunic_obj: bpy.types.Object | None = None,
+    include_baldric: bool = True,
+    include_rope: bool = True,
 ):
     """Conformal waist belt, flat cross-chest & back baldric terminating strictly at the belt, dual hip pouches, coiled rope + buckles."""
     bm = bmesh.new()
@@ -600,29 +602,30 @@ def build_belt_and_pouches(
                 return loc2 + n_out * off, n_out
         return Vector((px, waist_cy + py_sign * 0.11, pz)), Vector((0.0, py_sign, 0.0))
 
-    front_pts, front_nrms = [], []
-    for k in range(12):
-        t = k / 11.0
-        px = (waist_cx - 0.105) + t * 0.215
-        pz = 1.205 - t * (1.205 - belt_z)
-        wp, wn = _proj_torso(px, -1.0, pz, off=0.011)
-        front_pts.append(wp)
-        front_nrms.append(wn)
-    _add_flat_strap_strip(bm, front_pts, front_nrms, width=0.032, thickness=0.006)
+    if include_baldric:
+        front_pts, front_nrms = [], []
+        for k in range(12):
+            t = k / 11.0
+            px = (waist_cx - 0.105) + t * 0.215
+            pz = 1.205 - t * (1.205 - belt_z)
+            wp, wn = _proj_torso(px, -1.0, pz, off=0.011)
+            front_pts.append(wp)
+            front_nrms.append(wn)
+        _add_flat_strap_strip(bm, front_pts, front_nrms, width=0.032, thickness=0.006)
 
-    back_pts, back_nrms = [], []
-    for k in range(12):
-        t = k / 11.0
-        px = (waist_cx - 0.105) + t * 0.215
-        pz = 1.205 - t * (1.205 - belt_z)
-        wp, wn = _proj_torso(px, 1.0, pz, off=0.011)
-        back_pts.append(wp)
-        back_nrms.append(wn)
-    _add_flat_strap_strip(bm, back_pts, back_nrms, width=0.032, thickness=0.006)
+        back_pts, back_nrms = [], []
+        for k in range(12):
+            t = k / 11.0
+            px = (waist_cx - 0.105) + t * 0.215
+            pz = 1.205 - t * (1.205 - belt_z)
+            wp, wn = _proj_torso(px, 1.0, pz, off=0.011)
+            back_pts.append(wp)
+            back_nrms.append(wn)
+        _add_flat_strap_strip(bm, back_pts, back_nrms, width=0.032, thickness=0.006)
 
-    clasp_pt = front_pts[len(front_pts) // 2]
-    clasp_nrm = front_nrms[len(front_nrms) // 2]
-    _add_beveled_box(bm_trim, clasp_pt + clasp_nrm * 0.005, (0.040, 0.011, 0.036), bevel=0.003)
+        clasp_pt = front_pts[len(front_pts) // 2]
+        clasp_nrm = front_nrms[len(front_nrms) // 2]
+        _add_beveled_box(bm_trim, clasp_pt + clasp_nrm * 0.005, (0.040, 0.011, 0.036), bevel=0.003)
 
     # Beveled front buckle anchored directly to front belt ring point (-pi/2)
     bkl_pt, bkl_nrm = _proj_radial(-math.pi * 0.5, belt_z, off=0.013)
@@ -634,19 +637,20 @@ def build_belt_and_pouches(
         _add_beveled_box(bm, hp_pt + hp_nrm * 0.008, (0.038, 0.062, 0.064), bevel=0.008)
         _add_beveled_box(bm_trim, hp_pt + hp_nrm * 0.026 + Vector((0.0, 0.0, 0.016)), (0.010, 0.016, 0.016), bevel=0.002)
 
-    # Coiled grappling rope at right-rear hip anchored onto belt ring
-    rope_base, rope_nrm = _proj_radial(math.radians(150.0), belt_z - 0.040, off=0.014)
-    rope_c = rope_base + rope_nrm * 0.008
-    for k in range(3):
-        off = (k - 1) * 0.009
-        segs_r = 20
-        prev_p = None
-        for i in range(segs_r + 1):
-            a = (i / segs_r) * math.tau
-            p = rope_c + Vector((off, math.cos(a) * 0.040, math.sin(a) * 0.040))
-            if prev_p is not None:
-                _add_tube(bm, prev_p, p, 0.006, segs=6)
-            prev_p = p
+    if include_rope:
+        # Coiled grappling rope at right-rear hip anchored onto belt ring
+        rope_base, rope_nrm = _proj_radial(math.radians(150.0), belt_z - 0.040, off=0.014)
+        rope_c = rope_base + rope_nrm * 0.008
+        for k in range(3):
+            off = (k - 1) * 0.009
+            segs_r = 20
+            prev_p = None
+            for i in range(segs_r + 1):
+                a = (i / segs_r) * math.tau
+                p = rope_c + Vector((off, math.cos(a) * 0.040, math.sin(a) * 0.040))
+                if prev_p is not None:
+                    _add_tube(bm, prev_p, p, 0.006, segs=6)
+                prev_p = p
 
     mesh = bpy.data.meshes.new("Belt_PouchesMesh" if return_trim else "Belt_GearMesh")
     bm.to_mesh(mesh)
