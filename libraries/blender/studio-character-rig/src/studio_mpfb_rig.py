@@ -189,10 +189,10 @@ def _remove_helper_geometry_and_groups(body: bpy.types.Object) -> None:
 
 
 def create_mpfb_heroic_rigged_base(
-    gender: float = 0.75,
-    age: float = 0.48,
-    muscle: float = 0.62,
-    weight: float = 0.42,
+    gender: float = 0.90,
+    age: float = 0.46,
+    muscle: float = 0.66,
+    weight: float = 0.38,
     proportions: float = 0.55,
     head_scale: float = 1.03,
     hand_scale: float = 1.00,
@@ -207,6 +207,46 @@ def create_mpfb_heroic_rigged_base(
 
     Returns `(body_obj, eyes_obj, arm_obj)` normalized to exact unscaled `target_height` (1.52 m),
     feet at Z = 0.0, scale = (1, 1, 1).
+    """
+    body, eyes, arm_obj, _ = create_mpfb_heroic_rigged_base_with_assets(
+        gender=gender,
+        age=age,
+        muscle=muscle,
+        weight=weight,
+        proportions=proportions,
+        head_scale=head_scale,
+        hand_scale=hand_scale,
+        foot_scale=foot_scale,
+        target_height=target_height,
+        body_name=body_name,
+        rig_name=rig_name,
+        add_cape_bones=add_cape_bones,
+        add_socket_bones=add_socket_bones,
+        mhclo_specs=None,
+    )
+    return body, eyes, arm_obj
+
+
+def create_mpfb_heroic_rigged_base_with_assets(
+    gender: float = 0.90,
+    age: float = 0.46,
+    muscle: float = 0.66,
+    weight: float = 0.38,
+    proportions: float = 0.55,
+    head_scale: float = 1.03,
+    hand_scale: float = 1.00,
+    foot_scale: float = 1.00,
+    target_height: float = STUDIO_HERO_HEIGHT_M,
+    body_name: str = "Skin_HeadBody",
+    rig_name: str = "StudioHumanoidRig",
+    add_cape_bones: bool = True,
+    add_socket_bones: bool = True,
+    mhclo_specs: list[tuple[str, str, str]] | None = None,
+) -> tuple[bpy.types.Object, bpy.types.Object, bpy.types.Object, dict[str, bpy.types.Object]]:
+    """Create a CC0 MPFB2 human with native `game_engine` rig, weights, and optional fitted `.mhclo` assets.
+
+    `mhclo_specs`: list of `(output_obj_name, asset_type, rel_path)` relative to
+      `assets/character_kit/mpfb_cc0_assets/extracted/`.
     """
     mpfb = import_mpfb()
     base = mpfb.__name__
@@ -280,10 +320,31 @@ def create_mpfb_heroic_rigged_base(
     arm_obj.name = rig_name
     arm_obj.data.name = rig_name
 
+    # Load & fit any requested official MakeHuman CC0 `.mhclo` assets BEFORE deleting helpers & scaling!
+    loaded_assets: dict[str, bpy.types.Object] = {}
+    if mhclo_specs:
+        studio_kit_root = Path(__file__).resolve().parents[4]
+        mh_extracted = studio_kit_root / "assets" / "character_kit" / "mpfb_cc0_assets" / "extracted"
+        for out_name, asset_type, rel_path in mhclo_specs:
+            abs_path = mh_extracted / rel_path
+            if not abs_path.exists():
+                raise FileNotFoundError(f"MPFB2 CC0 .mhclo asset not found: {abs_path}")
+            asset_obj = HumanService.add_mhclo_asset(
+                str(abs_path),
+                body,
+                asset_type=asset_type,
+                subdiv_levels=0,
+                material_type="NONE",
+                set_up_rigging=True,
+                interpolate_weights=True,
+            )
+            asset_obj.name = out_name
+            loaded_assets[out_name] = asset_obj
+
     # Now clean helper geometry & unused non-bone vertex groups
     _remove_helper_geometry_and_groups(body)
 
-    # Measure bare body bounds and uniformly rescale body + eyes + armature bone heads/tails to target_height
+    # Measure bare body bounds and uniformly rescale body + assets + eyes + armature to target_height
     bpy.context.view_layer.update()
     mins, maxs = _world_aabb([body])
     raw_h = max(0.05, maxs.z - mins.z)
@@ -301,6 +362,17 @@ def create_mpfb_heroic_rigged_base(
     body.location = (0.0, 0.0, 0.0)
     body.rotation_euler = (0.0, 0.0, 0.0)
     body.scale = (1.0, 1.0, 1.0)
+
+    for aobj in loaded_assets.values():
+        a_mw = aobj.matrix_world.copy()
+        aobj.parent = None
+        aobj.matrix_world = Matrix.Identity(4)
+        for v in aobj.data.vertices:
+            v.co = ((a_mw @ v.co) - origin) * scale
+        aobj.data.update()
+        aobj.location = (0.0, 0.0, 0.0)
+        aobj.rotation_euler = (0.0, 0.0, 0.0)
+        aobj.scale = (1.0, 1.0, 1.0)
 
     scaled_eyes = {k: ((body_mw @ p) - origin) * scale for k, p in eye_centers.items()}
     eyes = _build_eyes(scaled_eyes, radius=0.0138)
@@ -434,6 +506,34 @@ def create_mpfb_heroic_rigged_base(
         p.use_smooth = True
     _ensure_uv_layer(body)
 
+    # Finalize fitted .mhclo assets with canonical bone names, clean weights & Armature binding
+    for aobj in loaded_assets.values():
+        for old_name, new_name in MPFB_TO_CANONICAL_BONES.items():
+            vg = aobj.vertex_groups.get(old_name)
+            if vg is not None:
+                vg.name = new_name
+        for vg in list(aobj.vertex_groups):
+            if vg.name not in valid_bone_names:
+                aobj.vertex_groups.remove(vg)
+        aobj.parent = arm_obj
+        a_mod = next((m for m in aobj.modifiers if m.type == "ARMATURE"), None)
+        if a_mod is None:
+            a_mod = aobj.modifiers.new("Armature", "ARMATURE")
+        a_mod.object = arm_obj
+        a_mod.use_deform_preserve_volume = False
+        bpy.ops.object.select_all(action="DESELECT")
+        aobj.select_set(True)
+        bpy.context.view_layer.objects.active = aobj
+        bpy.ops.object.vertex_group_limit_total(limit=4)
+        bpy.ops.object.vertex_group_normalize_all(lock_active=False)
+        unw = [v.index for v in aobj.data.vertices if not any(g.weight > 1e-4 for g in v.groups)]
+        if unw:
+            hvg = aobj.vertex_groups.get("Hips") or aobj.vertex_groups.new(name="Hips")
+            hvg.add(unw, 1.0, "REPLACE")
+        for p in aobj.data.polygons:
+            p.use_smooth = True
+        _ensure_uv_layer(aobj)
+
     for pb in arm_obj.pose.bones:
         pb.rotation_mode = "QUATERNION"
 
@@ -444,4 +544,4 @@ def create_mpfb_heroic_rigged_base(
     for k, pos in scaled_eyes.items():
         body[k] = [float(pos.x), float(pos.y), float(pos.z)]
 
-    return body, eyes, arm_obj
+    return body, eyes, arm_obj, loaded_assets

@@ -41,6 +41,15 @@ from studio_map_baker import pack_unified_paint_uvs, bake_character_detail_maps,
 - Bake with `CYCLES` (`device='CPU'`, `use_denoising=False`) and pack both PNGs into the `.blend` before glTF export.
 - `glTF Material Output` node group's `Occlusion` socket exports RGB packed textures straight into Godot 4.7 `StandardMaterial3D.AOTexture`.
 
+## v3 Cloth Sewing & Tailored Garments (`studio_cloth_tailor.py`)
+Prefer `studio_cloth_tailor.py` over legacy procedural `studio_garments.py` shells for medieval hoods, bandanas, sleeves, gloves, and boots:
+- `sew_medieval_hood_capelet(body_obj, arm_obj, tunic_obj=None, name="Cloak_Hood")` — continuous 2-panel medieval chaperon pattern simulated headlessly via Blender `CLOTH` (`use_sewing_springs=True`), eliminating neck gaps.
+- `sew_cloth_bandana_mask(body_obj, arm_obj, name="Head_Facemask")` — smooth wrapped cloth bandana anchored directly below MPFB2 `eye_left_pos` and weighted 100% to `Head`.
+- `build_tunic_with_clean_cuffs(body_obj, arm_obj, name="Tunic_Jerkin")` — perpendicular forearm-axis `bisect_plane` cuts + flared medieval tunic skirt with front V-notch slit.
+- `build_fitted_leather_gloves_and_bracers(body_obj, arm_obj, name="Bracers_Gloves")` — skin-tight `+1.6 mm` gloves (no Solidify on fingers, `fc.z > 0.72` forearm guard) + raised bracer cuff.
+- `build_overlay_spaulders(hood_obj, body_obj, arm_obj, name="Spaulders_Armor")` — layered shoulder guards projected onto the frozen sewn hood mantle (zero overlap).
+- `build_tall_boots_over_mpfb_shoes(body_obj, mpfb_shoes_obj, arm_obj)` — watertight tall laced leather boots + flush shin laces & ankle buckle.
+
 ## Smoke Test
 ```powershell
 & "J:\Blender\blender.exe" --background --python-exit-code 1 --python "C:\Users\Michael\Documents\00 - apps\game-studio-kit\libraries\blender\studio-character-sculpt\tests\build_and_verify_sculpt.py"
