@@ -271,12 +271,19 @@ def groom_hair_preset(
 
     is_hooded = preset == "hooded_fringe"
     is_helmet_nape = preset == "helmet_nape"
-    rear_off = 0.0015 if is_hooded else (0.004 if is_helmet_nape else 0.012)
+    is_priestess = preset == "long_priestess"
+    rear_off = 0.0015 if is_hooded else (0.004 if is_helmet_nape else (0.009 if is_priestess else 0.012))
     z_fit = 0.94 if is_hooded else 1.0
 
     eye_pos = body_obj.get("eye_left_pos")
     eye_z = float(eye_pos[2]) if eye_pos is not None else (head_c.z - head_r * 0.10)
     brow_z_rel = ((eye_z + 0.022) - head_c.z) / max(1e-4, head_r)
+    shld_z = (
+        float((arm_obj.matrix_world @ arm_obj.data.bones["UpperArm.L"].head_local).z)
+        if (arm_obj is not None and "UpperArm.L" in arm_obj.data.bones)
+        else (head_c.z - head_r * 1.95)
+    )
+    safe_drop_rel = ((shld_z + 0.032) - head_c.z) / max(1e-4, head_r)
 
     if is_helmet_nape:
         # 19 fine, closely-spaced, evenly tapered nape & rear-occipital locks (zero crown hair!)
@@ -309,6 +316,67 @@ def groom_hair_preset(
                         samples=12,
                     ),
                 )
+    elif is_priestess:
+        # 1. Soft center-parted brow bangs framing both temples (eyes 100% open & readable)
+        for side in (-1.0, 1.0):
+            for j in range(4):
+                t = j / 3.0
+                rx = side * (0.06 + t * 0.22)
+                tx = side * (0.28 + t * 0.58)
+                tz = brow_z_rel + 0.06 - t * 0.18
+                add_projected(
+                    [
+                        pt(rx, -0.26 + t * 0.10, 1.04 - t * 0.08),
+                        pt((rx + tx) * 0.5, -0.88 + t * 0.22, 0.78 - t * 0.10),
+                        pt(tx * 0.94, -0.96 + t * 0.34, 0.36 - t * 0.12),
+                        pt(tx, -0.88 + t * 0.38, tz),
+                    ],
+                    off=0.009,
+                )
+        # 2. 4 face-framing side tresses (2 per side) curving beside cheeks down above collarbone
+        for side in (-1.0, 1.0):
+            for j, (y_off, x_out) in enumerate(((-0.28, 0.90), (-0.06, 0.96))):
+                _add_lock_spline(
+                    cd,
+                    _catmull_rom_resample(
+                        [
+                            pt(side * (0.62 + j * 0.05), y_off * 0.4, 0.84 - j * 0.04),
+                            pt(side * x_out, y_off + 0.04, 0.28),
+                            pt(side * (x_out + 0.06), y_off + 0.14, -0.45),
+                            pt(side * (x_out + 0.10), y_off + 0.22, max(safe_drop_rel, -1.28 + j * 0.06)),
+                        ],
+                        samples=16,
+                    ),
+                )
+        # 3. 15 overlapping crown-to-shoulder rear ribbons ending cleanly above mantle
+        for i in range(15):
+            u = (i / 14.0) * 2.0 - 1.0
+            lat = u * 0.88
+            drop_z = max(safe_drop_rel, -1.36 + abs(u) * 0.18)
+            add_projected(
+                [
+                    pt(lat * 0.40, -0.34, 1.08),
+                    pt(lat * 0.72, 0.12, 1.12 - abs(u) * 0.12),
+                    pt(lat * 0.88, 0.72, 0.68 - abs(u) * 0.12),
+                    pt(lat * 0.92, 1.04, 0.12 - abs(u) * 0.10),
+                    pt(lat * 0.92, 1.08, -0.48 + abs(u) * 0.06),
+                    pt(lat * 0.90, 1.02, drop_z),
+                ],
+                off=rear_off,
+            )
+        # 4. 7 lower nape filler locks
+        for i in range(-3, 4):
+            ox = i * 0.22
+            drop_z = max(safe_drop_rel, -1.32 + abs(i) * 0.06)
+            add_projected(
+                [
+                    pt(ox * 0.64, 0.56, 0.46),
+                    pt(ox * 0.84, 0.98, 0.06),
+                    pt(ox * 0.86, 1.04, -0.52),
+                    pt(ox * 0.82, 0.98, drop_z),
+                ],
+                off=rear_off,
+            )
     else:
         # 1. Layered asymmetrical bangs / fringe framing full brow width & temples
         if is_hooded:
