@@ -12,7 +12,9 @@ import math
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
+
+from studio_humanoid_rig import set_arm_pose_anatomical
 
 STUDIO_KIT_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_UAL_GLTF = (
@@ -210,11 +212,233 @@ def _measure_clip_stride(arm_obj: bpy.types.Object, action_name: str, stance_tol
     return round(sum(strides) / len(strides), 4) if strides else 0.0
 
 
+# Reusable idle posture presets (world-space upright base + scaled breathing deltas)
+IDLE_POSTURE_PRESETS: dict[str, dict[str, float]] = {
+    "upright_ease": {
+        "torso_pitch_deg": 0.0,
+        "head_pitch_deg": 0.0,
+        "leg_adduct_deg": 3.5,
+        "knee_bend_deg": 4.0,
+        "arm_drop_deg": 34.0,
+        "arm_fwd_deg": 3.0,
+        "elbow_flex_deg": -34.0,
+        "arm_out_deg": 4.0,
+        "breath_scale": 0.55,
+        "leg_motion_scale": 0.12,
+    },
+    "heroic_attention": {
+        "torso_pitch_deg": -2.5,
+        "head_pitch_deg": -1.0,
+        "leg_adduct_deg": 4.0,
+        "knee_bend_deg": 2.0,
+        "arm_drop_deg": 36.0,
+        "arm_fwd_deg": 1.0,
+        "elbow_flex_deg": -38.0,
+        "arm_out_deg": 3.0,
+        "breath_scale": 0.45,
+        "leg_motion_scale": 0.10,
+    },
+    "rogue_prowl": {
+        "torso_pitch_deg": 6.0,
+        "head_pitch_deg": -4.0,
+        "leg_adduct_deg": 2.0,
+        "knee_bend_deg": 10.0,
+        "arm_drop_deg": 28.0,
+        "arm_fwd_deg": 8.0,
+        "elbow_flex_deg": -22.0,
+        "arm_out_deg": 6.0,
+        "breath_scale": 0.60,
+        "leg_motion_scale": 0.15,
+    },
+    "mystic_poise": {
+        "torso_pitch_deg": -1.0,
+        "head_pitch_deg": 0.0,
+        "leg_adduct_deg": 4.0,
+        "knee_bend_deg": 3.0,
+        "arm_drop_deg": 32.0,
+        "arm_fwd_deg": 5.0,
+        "elbow_flex_deg": -28.0,
+        "arm_out_deg": 4.0,
+        "breath_scale": 0.50,
+        "leg_motion_scale": 0.10,
+    },
+}
+
+
+def apply_idle_posture_preset(
+    dst_arm: bpy.types.Object,
+    preset: str = "upright_ease",
+    action_name: str = "idle_short",
+    cape_trail_deg: float = 9.0,
+) -> None:
+    """Replace a retargeted idle clip's hunched base pose with a clean world-space upright stance
+    while retaining scaled breathing sway and grounding the lowest foot sole at rest height."""
+    cfg = IDLE_POSTURE_PRESETS.get(preset, IDLE_POSTURE_PRESETS["upright_ease"])
+    act = bpy.data.actions.get(action_name)
+    if act is None:
+        return
+
+    scene = bpy.context.scene
+    prev_act = dst_arm.animation_data.action if dst_arm.animation_data else None
+    prev_f = scene.frame_current
+    dst_arm.animation_data_create()
+    dst_arm.animation_data.action = act
+
+    f0 = int(round(act.frame_range[0]))
+    f1 = int(round(act.frame_range[1]))
+    n_frames = max(1, f1 - f0)
+    mw3 = dst_arm.matrix_world.to_3x3()
+    foot_sole_z = _measure_foot_sole_offset(dst_arm)
+
+    # 1. Sample per-frame relative breathing deltas from retargeted idle clip
+    tracked_bones = [pb.name for pb in dst_arm.pose.bones if not pb.name.startswith("Cape_") and "Socket" not in pb.name]
+    f0_rots: dict[str, Quaternion] = {}
+    deltas: dict[int, dict[str, Quaternion]] = {}
+    for f in range(f0, f1 + 1):
+        scene.frame_set(f)
+        if f == f0:
+            for bn in tracked_bones:
+                pb = dst_arm.pose.bones[bn]
+                pb.rotation_mode = "QUATERNION"
+                f0_rots[bn] = pb.rotation_quaternion.copy()
+        d_map: dict[str, Quaternion] = {}
+        for bn in tracked_bones:
+            pb = dst_arm.pose.bones[bn]
+            pb.rotation_mode = "QUATERNION"
+            d_map[bn] = (f0_rots[bn].inverted() @ pb.rotation_quaternion).normalized()
+        deltas[f] = d_map
+
+    # 2. Construct clean upright base pose in world space (immune to local bone axis flips)
+    def _world_to_local(pb: bpy.types.PoseBone, q_world: Quaternion) -> Quaternion:
+        r = (mw3 @ pb.bone.matrix_local.to_3x3()).to_quaternion().normalized()
+        return (r.inverted() @ q_world @ r).normalized()
+
+    _reset_pose(dst_arm)
+    ident = Quaternion((1.0, 0.0, 0.0, 0.0))
+
+    torso_step = cfg["torso_pitch_deg"] / 3.0
+    for bn in ("Spine", "Chest", "UpperChest"):
+        pb = dst_arm.pose.bones.get(bn)
+        if pb is not None:
+            q_w = Euler((math.radians(torso_step), 0.0, 0.0), "XYZ").to_quaternion()
+            pb.rotation_quaternion = _world_to_local(pb, q_w)
+
+    # Counter MPFB2's natural forward neck rest tilt so face/visor gazes dead level forward
+    pb_nk = dst_arm.pose.bones.get("Neck")
+    if pb_nk is not None:
+        q_w = Euler((math.radians(-4.0 + cfg["head_pitch_deg"] * 0.4), 0.0, 0.0), "XYZ").to_quaternion()
+        pb_nk.rotation_quaternion = _world_to_local(pb_nk, q_w)
+    pb_hd = dst_arm.pose.bones.get("Head")
+    if pb_hd is not None:
+        q_w = Euler((math.radians(4.0 + cfg["head_pitch_deg"] * 0.6), 0.0, 0.0), "XYZ").to_quaternion()
+        pb_hd.rotation_quaternion = _world_to_local(pb_hd, q_w)
+
+    # Straight upright legs with subtle adduction (narrowed from A-pose) & tiny knee softness
+    add_deg = cfg["leg_adduct_deg"]
+    kb_deg = cfg["knee_bend_deg"]
+    for side, sgn in (("L", -1.0), ("R", 1.0)):
+        pb_ul = dst_arm.pose.bones.get(f"UpperLeg.{side}")
+        if pb_ul is not None:
+            q_w = Euler((math.radians(-kb_deg * 0.5), math.radians(sgn * add_deg), 0.0), "XYZ").to_quaternion()
+            pb_ul.rotation_quaternion = _world_to_local(pb_ul, q_w)
+        pb_ll = dst_arm.pose.bones.get(f"LowerLeg.{side}")
+        if pb_ll is not None:
+            q_w = Euler((math.radians(kb_deg), 0.0, 0.0), "XYZ").to_quaternion()
+            pb_ll.rotation_quaternion = _world_to_local(pb_ll, q_w)
+        pb_ft = dst_arm.pose.bones.get(f"Foot.{side}")
+        if pb_ft is not None:
+            q_w = Euler((math.radians(-kb_deg * 0.5), math.radians(-sgn * add_deg), 0.0), "XYZ").to_quaternion()
+            pb_ft.rotation_quaternion = _world_to_local(pb_ft, q_w)
+
+    # Natural relaxed arms hanging comfortably beside the hips
+    for side in ("L", "R"):
+        set_arm_pose_anatomical(
+            dst_arm,
+            side,
+            drop_deg=cfg["arm_drop_deg"],
+            swing_forward_deg=cfg["arm_fwd_deg"],
+            elbow_flex_deg=cfg["elbow_flex_deg"],
+            out_deg=cfg["arm_out_deg"],
+        )
+    # Soft natural finger curl (avoid stiff splayed zombie hands)
+    for sfx in ("l", "r"):
+        for f_name, angs in (
+            ("index", (16.0, 22.0, 12.0)),
+            ("middle", (18.0, 24.0, 14.0)),
+            ("ring", (20.0, 26.0, 16.0)),
+            ("pinky", (22.0, 28.0, 18.0)),
+        ):
+            for seg, deg in zip(("01", "02", "03"), angs):
+                pb_f = dst_arm.pose.bones.get(f"{f_name}_{seg}_{sfx}")
+                if pb_f is not None:
+                    pb_f.rotation_mode = "QUATERNION"
+                    pb_f.rotation_quaternion = Euler((math.radians(deg), 0.0, 0.0), "XYZ").to_quaternion()
+
+    base_rots: dict[str, Quaternion] = {
+        bn: dst_arm.pose.bones[bn].rotation_quaternion.copy() for bn in tracked_bones
+    }
+
+    # 3. Write clean upright keyframes with scaled breathing sway & foot grounding
+    leg_set = {"Hips", "UpperLeg.L", "UpperLeg.R", "LowerLeg.L", "LowerLeg.R", "Foot.L", "Foot.R", "Toes.L", "Toes.R"}
+    finger_prefixes = ("index_", "middle_", "ring_", "pinky_", "thumb_")
+    min_foot_z = 1e9
+    hip_z_keys: list[tuple[int, Vector]] = []
+    inv_hip = dst_arm.pose.bones["Hips"].bone.matrix_local.to_3x3().inverted() if "Hips" in dst_arm.pose.bones else Matrix.Identity(3)
+
+    for f in range(f0, f1 + 1):
+        phase = ((f - f0) / n_frames) * math.tau * 2.0
+        for bn in tracked_bones:
+            pb = dst_arm.pose.bones[bn]
+            if any(bn.startswith(p) for p in finger_prefixes):
+                sc = 0.0
+            elif bn in leg_set:
+                sc = cfg["leg_motion_scale"]
+            else:
+                sc = cfg["breath_scale"]
+            pb.rotation_mode = "QUATERNION"
+            pb.rotation_quaternion = (base_rots[bn] @ ident.slerp(deltas[f][bn], sc)).normalized()
+            pb.keyframe_insert(data_path="rotation_quaternion", frame=f)
+
+        dw = Vector((0.0, 0.0, math.sin(phase) * 0.002))
+        if "Hips" in dst_arm.pose.bones:
+            pb_h = dst_arm.pose.bones["Hips"]
+            pb_h.location = inv_hip @ dw
+            pb_h.keyframe_insert(data_path="location", frame=f)
+        hip_z_keys.append((f, dw))
+
+        _relax_cape(dst_arm, trail_deg=cape_trail_deg, wave_amp_deg=0.6, phase=phase)
+        for cn in ("L", "C", "R"):
+            for ri in range(1, 5):
+                cpb = dst_arm.pose.bones.get(f"Cape_{cn}_{ri:02d}")
+                if cpb is not None:
+                    cpb.keyframe_insert(data_path="rotation_quaternion", frame=f)
+
+        bpy.context.view_layer.update()
+        for fbn in ("Foot.L", "Foot.R"):
+            fpb = dst_arm.pose.bones.get(fbn)
+            if fpb is not None:
+                fz = (dst_arm.matrix_world @ fpb.tail).z
+                if fz < min_foot_z:
+                    min_foot_z = fz
+
+    if "Hips" in dst_arm.pose.bones and min_foot_z < 1e8:
+        z_shift = foot_sole_z - min_foot_z
+        pb_h = dst_arm.pose.bones["Hips"]
+        for f, dw in hip_z_keys:
+            pb_h.location = inv_hip @ Vector((dw.x, dw.y, dw.z + z_shift))
+            pb_h.keyframe_insert(data_path="location", frame=f)
+
+    dst_arm.animation_data.action = prev_act
+    scene.frame_set(prev_f)
+    print(f"[POSTURE] Applied idle posture preset '{preset}' to '{action_name}' ({n_frames + 1} frames)")
+
+
 def retarget_quaternius_clips(
     dst_arm: bpy.types.Object,
     ual_gltf_path: Path = DEFAULT_UAL_GLTF,
     clip_map: dict[str, tuple[str, bool, float]] | None = None,
     clear_existing_nla: bool = True,
+    idle_posture: str | None = "upright_ease",
 ) -> dict[str, float]:
     """Import Quaternius UAL GLTF, retarget mapped clips onto `dst_arm`, push to NLA, clean up."""
     if not ual_gltf_path.exists():
@@ -403,6 +627,11 @@ def retarget_quaternius_clips(
                 bpy.data.actions.remove(a, do_unlink=True)
             except Exception:
                 pass
+
+    # Replace hunched Quaternius Idle_Loop base with clean world-space upright stance
+    if idle_posture and "idle_short" in bpy.data.actions:
+        cape_deg = clip_map["idle_short"][2] if "idle_short" in clip_map else 9.0
+        apply_idle_posture_preset(dst_arm, preset=idle_posture, action_name="idle_short", cape_trail_deg=cape_deg)
 
     walk_stride = _measure_clip_stride(dst_arm, "walk")
     run_stride = _measure_clip_stride(dst_arm, "run")
