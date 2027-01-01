@@ -50,6 +50,15 @@ Prefer `studio_cloth_tailor.py` over legacy procedural `studio_garments.py` shel
 - `build_overlay_spaulders(hood_obj, body_obj, arm_obj, name="Spaulders_Armor")` — layered shoulder guards projected onto the frozen sewn hood mantle (zero overlap).
 - `build_tall_boots_over_mpfb_shoes(body_obj, mpfb_shoes_obj, arm_obj)` — watertight tall laced leather boots + flush shin laces & ankle buckle.
 
+## Compact QA Runner (`studio_qa_compact.py`)
+Headless Blender QA wrapper that writes the full JSON report to `<out-dir>/qa_report.json` and emits a `<=18`-line summary (`COMPACT_QA_BEGIN`..`COMPACT_QA_END`) with optional hard pre-flight exit code `2` on gate failure. Skips the 25s Blender dossier render unless `--render-dossier` is passed.
+```powershell
+& "J:\Blender\blender.exe" --background --python-exit-code 1 --python "libraries\blender\studio-character-sculpt\src\studio_qa_compact.py" -- `
+    --blend "path\to\hero.blend" --out-dir "path\to\qa_out" `
+    --pairs "Headgear_Circlet:Skin_HeadBody,RightSheathPivot:Skin_HeadBody" `
+    --fail-pairs "Headgear_Circlet:Skin_HeadBody=0,RightSheathPivot:Skin_HeadBody=0"
+```
+
 ## Smoke Test
 ```powershell
 & "J:\Blender\blender.exe" --background --python-exit-code 1 --python "C:\Users\Michael\Documents\00 - apps\game-studio-kit\libraries\blender\studio-character-sculpt\tests\build_and_verify_sculpt.py"
