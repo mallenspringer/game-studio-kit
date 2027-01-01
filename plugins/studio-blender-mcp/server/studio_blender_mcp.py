@@ -54,7 +54,7 @@ class BlenderWorkerClient:
             if mode == "live":
                 target_port = port or 9876
                 s = socket.create_connection((host, target_port), timeout=5.0)
-                s.settimeout(120.0)
+                s.settimeout(240.0)
                 self.sock = s
                 self.mode = "live"
                 self.host = host
@@ -114,7 +114,7 @@ class BlenderWorkerClient:
                     threading.Thread(target=lambda st=stream: [None for _ in st], daemon=True).start()
 
             s = socket.create_connection((host, ready_port), timeout=5.0)
-            s.settimeout(120.0)
+            s.settimeout(240.0)
             self.sock = s
             self.mode = "headless"
             self.host = host
@@ -303,6 +303,21 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "render_character_qa_dossier",
+        "description": "Render 4 standardized character QA sheets (clay-vs-zone turnaround, 6-panel macro closeups, locomotion strip, and action strip with prop toggling).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_dir": {"type": "string", "default": ""},
+                "tile_size": {"type": "integer", "default": 384},
+                "samples": {"type": "integer", "default": 12},
+                "idle_clip": {"type": "string", "default": "idle_short"},
+                "locomotion_clips": {"type": "array", "items": {"type": "string"}, "default": ["idle_short", "walk", "run"]},
+                "action_clips": {"type": "array", "items": {"type": "string"}, "default": ["idle_long", "battle_idle", "slash"]},
+            },
+        },
+    },
+    {
         "name": "check_clipping",
         "description": "Detect mesh-to-mesh intersections across animation frames via BVHTree.overlap (supports auto_pairs all-pairs matrix).",
         "inputSchema": {
@@ -344,7 +359,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "audit_character_rig",
-        "description": "Audit heroic proportions (heads tall), hand-to-head ratio, stance width ratio, elbow weight blend band, and sheath socket Z bounds.",
+        "description": "Audit heroic proportions, hand ratio, stance width, elbow weight band, sheath socket Z bounds, spine uprightness, idle foot stability, and belt/cape attachment gaps.",
         "inputSchema": {
             "type": "object",
             "properties": {},

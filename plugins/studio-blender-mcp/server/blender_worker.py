@@ -181,7 +181,7 @@ def _make_zone_id_material(obj_name: str) -> bpy.types.Material:
 
 
 @contextlib.contextmanager
-def _temp_studio_rig(center: Vector, radius: float, clay: bool, zone_id: bool = False):
+def _temp_studio_rig(center: Vector, radius: float, clay: bool, zone_id: bool = False, include_hidden_meshes: bool = False):
     """Temporarily install raking 3-point lights, camera, and optional clay/zone-id materials; restore cleanly."""
     scene = bpy.context.scene
     prev_cam = scene.camera
@@ -230,8 +230,13 @@ def _temp_studio_rig(center: Vector, radius: float, clay: bool, zone_id: bool = 
     scene.camera = cam
     temp_objs.append(cam)
 
+    target_meshes = (
+        [o for o in bpy.data.objects if o.type == "MESH" and o.data is not None]
+        if include_hidden_meshes
+        else _visible_renderable_objs()
+    )
     if zone_id:
-        for o in _visible_renderable_objs():
+        for o in target_meshes:
             if o.type == "MESH" and o.data is not None:
                 saved_mats.append((o, list(o.data.materials)))
                 zmat = _make_zone_id_material(o.name)
@@ -241,7 +246,7 @@ def _temp_studio_rig(center: Vector, radius: float, clay: bool, zone_id: bool = 
     elif clay:
         clay_mat = _make_clay_material()
         temp_mats.append(clay_mat)
-        for o in _visible_renderable_objs():
+        for o in target_meshes:
             if o.type == "MESH" and o.data is not None:
                 saved_mats.append((o, list(o.data.materials)))
                 o.data.materials.clear()
@@ -901,166 +906,653 @@ def handle_session_status(_args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _classify_props() -> dict[str, list[bpy.types.Object]]:
+    """Classify weapon, sheath, and whetstone/idle-prop meshes for dossier visibility toggling."""
+    sheaths: list[bpy.types.Object] = []
+    whetstones: list[bpy.types.Object] = []
+    left_weapons: list[bpy.types.Object] = []
+    right_weapons: list[bpy.types.Object] = []
+    weapon_kws = ("weapon", "dagger", "sword", "blade", "staff", "bow", "shield", "axe", "mace")
+    for o in bpy.data.objects:
+        if o.type != "MESH":
+            continue
+        nl = o.name.lower()
+        pb_l = (o.parent_bone or "").lower()
+        if "sheath" in nl:
+            sheaths.append(o)
+        elif "whetstone" in nl or "idleprop" in nl:
+            whetstones.append(o)
+        elif any(k in nl for k in weapon_kws):
+            if "left" in nl or nl.endswith(".l") or nl.endswith("_l") or ".l" in pb_l or pb_l.endswith("_l"):
+                left_weapons.append(o)
+            elif "right" in nl or nl.endswith(".r") or nl.endswith("_r") or ".r" in pb_l or pb_l.endswith("_r"):
+                right_weapons.append(o)
+            else:
+                right_weapons.append(o)
+    return {
+        "sheaths": sheaths,
+        "whetstones": whetstones,
+        "left_weapons": left_weapons,
+        "right_weapons": right_weapons,
+    }
+
+
+def _set_prop_mode(props: dict[str, list[bpy.types.Object]], mode: str) -> None:
+    def _vis(objs: list[bpy.types.Object], show: bool) -> None:
+        for o in objs:
+            o.hide_render = not show
+            o.hide_viewport = not show
+
+    if mode == "sheathed":
+        _vis(props["left_weapons"], False)
+        _vis(props["right_weapons"], False)
+        _vis(props["whetstones"], False)
+        _vis(props["sheaths"], True)
+    elif mode == "sharpen":
+        _vis(props["left_weapons"], False)
+        _vis(props["right_weapons"], True)
+        _vis(props["whetstones"], True)
+        for o in props["sheaths"]:
+            nl = o.name.lower()
+            is_right = "right" in nl or nl.endswith(".r") or nl.endswith("_r") or ".r" in (o.parent_bone or "").lower()
+            _vis([o], not is_right)
+    elif mode == "combat":
+        _vis(props["left_weapons"], True)
+        _vis(props["right_weapons"], True)
+        _vis(props["whetstones"], False)
+        _vis(props["sheaths"], False)
+
+
+def _sample_action_frames(act: bpy.types.Action, count: int) -> list[int]:
+    f0, f1 = int(act.frame_range[0]), int(act.frame_range[1])
+    if f1 <= f0:
+        return [f0]
+    if count <= 1:
+        return [f0]
+    return [int(round(f0 + (f1 - f0) * (i / max(1, count - 1)))) for i in range(count)]
+
+
+def handle_render_character_qa_dossier(args: dict[str, Any]) -> dict[str, Any]:
+    """Render 4 standardized character QA sheets (turnaround clay vs zone, 6-panel closeups, locomotion, actions)."""
+    out_dir = Path(args.get("output_dir") or (_TEMP_DIR / "qa_dossier")).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tile = max(200, min(640, int(args.get("tile_size", 384))))
+    samples = max(4, min(64, int(args.get("samples", 12))))
+    idle_clip = str(args.get("idle_clip") or "idle_short")
+    loco_req = list(args.get("locomotion_clips") or ["idle_short", "walk", "run"])
+    act_req = list(args.get("action_clips") or ["idle_long", "battle_idle", "slash"])
+
+    scene = bpy.context.scene
+    arm = _get_primary_armature()
+    prev_frame = scene.frame_current
+    prev_action = arm.animation_data.action if (arm and arm.animation_data) else None
+    saved_vis = {o.name: (o.hide_render, o.hide_viewport) for o in bpy.data.objects}
+    props = _classify_props()
+    temp_files: list[Path] = []
+
+    def _first_available_action() -> bpy.types.Action | None:
+        if prev_action is not None:
+            return prev_action
+        return bpy.data.actions[0] if bpy.data.actions else None
+
+    def _set_pose(clip_name: str, frame_frac: float = 0.0) -> bpy.types.Action | None:
+        act = bpy.data.actions.get(clip_name) if clip_name else None
+        if act is None:
+            act = _first_available_action()
+        if arm is not None and act is not None:
+            arm.animation_data_create()
+            arm.animation_data.action = act
+            f0, f1 = int(act.frame_range[0]), int(act.frame_range[1])
+            f = int(round(f0 + (f1 - f0) * max(0.0, min(1.0, frame_frac))))
+            scene.frame_set(f)
+        else:
+            scene.frame_set(prev_frame)
+        return act
+
+    def _render_tile(cam: bpy.types.Object, tag: str) -> Path:
+        tp = _TEMP_DIR / f"_dossier_{tag}.png"
+        scene.render.filepath = str(tp)
+        bpy.ops.render.render(write_still=True)
+        temp_files.append(tp)
+        return tp
+
+    out_turnaround = out_dir / "01_turnaround_clay_vs_zone.png"
+    out_closeups = out_dir / "02_closeups_6panel.png"
+    out_loco = out_dir / "03_locomotion.png"
+    out_actions = out_dir / "04_actions.png"
+
+    loco_used: list[str] = []
+    act_used: list[str] = []
+
+    try:
+        # Base framing on idle_clip frame 1 (sheathed)
+        _set_prop_mode(props, "sheathed")
+        _set_pose(idle_clip, 0.0)
+        bpy.context.view_layer.update()
+        full_focus, full_dist, full_lens = _resolve_region_focus("full", "")
+        full_dist *= 1.06
+        rig_rad = max(0.6, full_dist * 0.45)
+
+        # 1) Turnaround: Row 0 clay, Row 1 zone_id (0, 90, 180, 270 deg)
+        tt_rows: list[list[Path]] = []
+        angles_tt = [0.0, 90.0, 180.0, 270.0]
+        for row_name, is_clay, is_zone in (("clay", True, False), ("zone", False, True)):
+            with _temp_studio_rig(full_focus, radius=rig_rad, clay=is_clay, zone_id=is_zone, include_hidden_meshes=True) as cam:
+                scene.render.resolution_x = tile
+                scene.render.resolution_y = tile
+                if hasattr(scene.eevee, "taa_render_samples"):
+                    scene.eevee.taa_render_samples = samples
+                row_paths: list[Path] = []
+                for idx, az in enumerate(angles_tt):
+                    _aim_cam(cam, full_focus, full_dist, az, 8.0, full_lens)
+                    row_paths.append(_render_tile(cam, f"tt_{row_name}_{idx}"))
+                tt_rows.append(row_paths)
+        _stitch_grid(tt_rows, out_turnaround)
+
+        # 2) 2x3 Macro Zone-ID Closeups
+        with _temp_studio_rig(full_focus, radius=rig_rad, clay=False, zone_id=True, include_hidden_meshes=True) as cam:
+            scene.render.resolution_x = tile
+            scene.render.resolution_y = tile
+            if hasattr(scene.eevee, "taa_render_samples"):
+                scene.eevee.taa_render_samples = samples
+
+            _set_prop_mode(props, "sheathed")
+            _set_pose(idle_clip, 0.0)
+            bpy.context.view_layer.update()
+
+            cu_row0: list[Path] = []
+            for tag, region, az, el, pad in (
+                ("face", "face", 0.0, 4.0, 0.95),
+                ("neck_side", "neck", 80.0, 6.0, 1.05),
+                ("neck_rear", "neck", 160.0, 10.0, 1.15),
+            ):
+                fc, dist, lens = _resolve_region_focus(region, "")
+                _aim_cam(cam, fc, dist * pad, az, el, lens)
+                cu_row0.append(_render_tile(cam, f"cu_{tag}"))
+
+            cu_row1: list[Path] = []
+            # Panel 4: hips/belt/baldric/sheaths
+            fc, dist, lens = _resolve_region_focus("hips", "")
+            _aim_cam(cam, fc, dist * 1.05, 35.0, 6.0, lens)
+            cu_row1.append(_render_tile(cam, "cu_hips"))
+
+            # Panel 5: hands gripping weapons in battle_idle (fallback slash / idle_clip)
+            hand_clip = next(
+                (c for c in ("battle_idle", "slash", idle_clip) if c in bpy.data.actions),
+                "",
+            )
+            _set_prop_mode(props, "combat")
+            _set_pose(hand_clip, 0.0)
+            bpy.context.view_layer.update()
+            p_hl = _find_bone_world_pos(arm, ("Hand.L", "hand_l")) if arm else None
+            p_hr = _find_bone_world_pos(arm, ("Hand.R", "hand_r")) if arm else None
+            if p_hl is not None and p_hr is not None:
+                h_fc = (p_hl + p_hr) * 0.5
+                h_dist = max(0.46, (p_hl - p_hr).length * 1.9)
+                h_lens = 65.0
+            else:
+                h_fc, h_dist, h_lens = _resolve_region_focus("hands", "")
+            _aim_cam(cam, h_fc, h_dist, 25.0, 12.0, h_lens)
+            cu_row1.append(_render_tile(cam, "cu_hands"))
+
+            # Panel 6: boots/ankles/laces
+            _set_prop_mode(props, "sheathed")
+            _set_pose(idle_clip, 0.0)
+            bpy.context.view_layer.update()
+            fc, dist, lens = _resolve_region_focus("boots", "")
+            _aim_cam(cam, fc, dist * 1.0, 30.0, 10.0, lens)
+            cu_row1.append(_render_tile(cam, "cu_boots"))
+
+        _stitch_grid([cu_row0, cu_row1], out_closeups)
+
+        # 3) Locomotion strip (zone_id, sheathed, Front + Side x 4 frames per clip)
+        loco_clips = [c for c in loco_req if c in bpy.data.actions]
+        if not loco_clips:
+            fb = _first_available_action()
+            if fb is not None:
+                loco_clips = [fb.name]
+        loco_used = list(loco_clips)
+        loco_rows: list[list[Path]] = []
+        with _temp_studio_rig(full_focus, radius=rig_rad, clay=False, zone_id=True, include_hidden_meshes=True) as cam:
+            scene.render.resolution_x = tile
+            scene.render.resolution_y = tile
+            if hasattr(scene.eevee, "taa_render_samples"):
+                scene.eevee.taa_render_samples = samples
+            _set_prop_mode(props, "sheathed")
+            for c_idx, cname in enumerate(loco_clips):
+                act = bpy.data.actions.get(cname)
+                if act is None or arm is None:
+                    continue
+                arm.animation_data_create()
+                arm.animation_data.action = act
+                frames = _sample_action_frames(act, 4)
+                for ang_tag, az, el in (("front", 0.0, 6.0), ("side", 82.0, 6.0)):
+                    _aim_cam(cam, full_focus, full_dist, az, el, full_lens)
+                    row_paths = []
+                    for f_idx, f in enumerate(frames):
+                        scene.frame_set(f)
+                        row_paths.append(_render_tile(cam, f"loco_{c_idx}_{ang_tag}_{f_idx}"))
+                    loco_rows.append(row_paths)
+        if loco_rows:
+            _stitch_grid(loco_rows, out_loco)
+
+        # 4) Action strip (zone_id, sharpen for idle_long else combat, Front-3/4 + Side x 4 frames per clip)
+        act_clips = [c for c in act_req if c in bpy.data.actions]
+        if not act_clips:
+            fb = _first_available_action()
+            if fb is not None:
+                act_clips = [fb.name]
+        act_used = list(act_clips)
+        act_rows: list[list[Path]] = []
+        with _temp_studio_rig(full_focus, radius=rig_rad, clay=False, zone_id=True, include_hidden_meshes=True) as cam:
+            scene.render.resolution_x = tile
+            scene.render.resolution_y = tile
+            if hasattr(scene.eevee, "taa_render_samples"):
+                scene.eevee.taa_render_samples = samples
+            for c_idx, cname in enumerate(act_clips):
+                act = bpy.data.actions.get(cname)
+                if act is None or arm is None:
+                    continue
+                _set_prop_mode(props, "sharpen" if "idle_long" in cname.lower() else "combat")
+                arm.animation_data_create()
+                arm.animation_data.action = act
+                frames = _sample_action_frames(act, 4)
+                for ang_tag, az, el in (("f34", 35.0, 8.0), ("side", 82.0, 6.0)):
+                    _aim_cam(cam, full_focus, full_dist, az, el, full_lens)
+                    row_paths = []
+                    for f_idx, f in enumerate(frames):
+                        scene.frame_set(f)
+                        row_paths.append(_render_tile(cam, f"act_{c_idx}_{ang_tag}_{f_idx}"))
+                    act_rows.append(row_paths)
+        if act_rows:
+            _stitch_grid(act_rows, out_actions)
+    finally:
+        for tp in temp_files:
+            tp.unlink(missing_ok=True)
+        for name, (hr, hv) in saved_vis.items():
+            o = bpy.data.objects.get(name)
+            if o is not None:
+                o.hide_render = hr
+                o.hide_viewport = hv
+        if arm is not None and arm.animation_data is not None:
+            arm.animation_data.action = prev_action
+        scene.frame_set(prev_frame)
+
+    return {
+        "status": "ok",
+        "output_dir": str(out_dir),
+        "sheets": {
+            "turnaround": str(out_turnaround),
+            "closeups": str(out_closeups),
+            "locomotion": str(out_loco),
+            "actions": str(out_actions),
+        },
+        "locomotion_clips": loco_used,
+        "action_clips": act_used,
+    }
+
+
+def _percentile(vals: list[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    pos = max(0.0, min(1.0, q)) * (len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return s[lo]
+    t = pos - lo
+    return s[lo] * (1.0 - t) + s[hi] * t
+
+
 def handle_audit_character_rig(_args: dict[str, Any]) -> dict[str, Any]:
-    """Audit heroic proportions, hand ratio, stance width, elbow weight band, and sheath Z bounds."""
+    """Audit heroic proportions, hand ratio, stance width, elbow weight band, sheath Z bounds, spine lean, idle foot drift, and garment attachment gaps."""
     arm = _get_primary_armature()
     if arm is None:
         raise RuntimeError("No Armature found in scene.")
 
-    objs = _visible_renderable_objs()
-    body_candidates = [o for o in objs if o.type == "MESH" and any(k in o.name.lower() for k in ("skin", "body", "hero"))]
-    primary_body = body_candidates[0] if body_candidates else None
-    mins, maxs, _ = _world_aabb(body_candidates if body_candidates else objs)
-    height_m = max(0.05, float(maxs.z - mins.z))
+    scene = bpy.context.scene
+    prev_frame = scene.frame_current
+    prev_action = arm.animation_data.action if arm.animation_data else None
 
-    head_bn = _find_bone_name(arm, ("Head", "head"))
-    head_h = 0.0
-    # Measure anatomical chin-to-crown head height from Head-weighted vertices first
-    if head_bn and primary_body is not None:
-        hvg = primary_body.vertex_groups.get(head_bn)
-        if hvg is not None:
-            idx = hvg.index
+    try:
+        objs = _visible_renderable_objs()
+        body_candidates = [o for o in objs if o.type == "MESH" and any(k in o.name.lower() for k in ("skin", "body", "hero"))]
+        primary_body = body_candidates[0] if body_candidates else None
+        mins, maxs, _ = _world_aabb(body_candidates if body_candidates else objs)
+        height_m = max(0.05, float(maxs.z - mins.z))
+
+        head_bn = _find_bone_name(arm, ("Head", "head"))
+        head_h = 0.0
+        # Measure anatomical chin-to-crown head height from Head-weighted vertices first
+        if head_bn and primary_body is not None:
+            hvg = primary_body.vertex_groups.get(head_bn)
+            if hvg is not None:
+                idx = hvg.index
+                mw = primary_body.matrix_world
+                hzs = [
+                    (mw @ v.co).z
+                    for v in primary_body.data.vertices
+                    for g in v.groups
+                    if g.group == idx and g.weight >= 0.65
+                ]
+                if len(hzs) >= 20:
+                    head_h = float(max(hzs) - min(hzs))
+        if head_h < 0.05 and head_bn:
+            hb = arm.data.bones[head_bn]
+            head_h = float(((arm.matrix_world @ hb.tail_local) - (arm.matrix_world @ hb.head_local)).length) * 1.42
+        if head_h < 0.05:
+            head_h = height_m / 6.5
+        heads_tall = height_m / max(1e-4, head_h)
+
+        issues: list[str] = []
+        heads_ok = 5.6 <= heads_tall <= 7.4
+        if not heads_ok:
+            issues.append(f"heads_tall={heads_tall:.2f} outside [5.6, 7.4]")
+
+        # Hand-to-head ratio across all visible meshes (catches oven-mitt gloves)
+        hand_spans: list[float] = []
+        for side_cands in (("Hand.L", "hand_l"), ("Hand.R", "hand_r")):
+            h_bn = _find_bone_name(arm, side_cands)
+            if not h_bn:
+                continue
+            pts: list[Vector] = []
+            for o in objs:
+                if o.type != "MESH" or o.data is None:
+                    continue
+                vg = o.vertex_groups.get(h_bn)
+                if vg is None:
+                    continue
+                idx = vg.index
+                mw = o.matrix_world
+                for v in o.data.vertices:
+                    for g in v.groups:
+                        if g.group == idx and g.weight >= 0.5:
+                            pts.append(mw @ v.co)
+                            break
+            if len(pts) >= 4:
+                span = max(
+                    max(p.x for p in pts) - min(p.x for p in pts),
+                    max(p.y for p in pts) - min(p.y for p in pts),
+                    max(p.z for p in pts) - min(p.z for p in pts),
+                )
+                hand_spans.append(float(span))
+        hand_to_head_ratio = (max(hand_spans) / max(1e-4, head_h)) if hand_spans else 0.0
+        hand_ok = (hand_to_head_ratio <= 1.08) if hand_spans else True
+        if not hand_ok:
+            issues.append(f"hand_to_head_ratio={hand_to_head_ratio:.2f} > 1.08 (oversized hands/gloves)")
+
+        # Stance ratio: ankle separation / shoulder separation (catches bow-legged stances)
+        ankle_l = _find_bone_name(arm, ("Foot.L", "foot_l"))
+        ankle_r = _find_bone_name(arm, ("Foot.R", "foot_r"))
+        shld_l = _find_bone_name(arm, ("UpperArm.L", "upperarm_l"))
+        shld_r = _find_bone_name(arm, ("UpperArm.R", "upperarm_r"))
+        stance_ratio = 0.0
+        stance_ok = True
+        if ankle_l and ankle_r and shld_l and shld_r:
+            ax = abs((arm.matrix_world @ arm.data.bones[ankle_l].head_local).x - (arm.matrix_world @ arm.data.bones[ankle_r].head_local).x)
+            sx = abs((arm.matrix_world @ arm.data.bones[shld_l].head_local).x - (arm.matrix_world @ arm.data.bones[shld_r].head_local).x)
+            stance_ratio = ax / max(1e-4, sx)
+            stance_ok = stance_ratio <= 0.65
+            if not stance_ok:
+                issues.append(f"stance_ratio={stance_ratio:.2f} > 0.65 (bow-legged stance)")
+
+        # Elbow weight transition band width (catches smeared rubber-band ARMATURE_AUTO weights)
+        elbow_bands: dict[str, float] = {}
+        elbow_ok = True
+        if primary_body is not None:
             mw = primary_body.matrix_world
-            hzs = [
-                (mw @ v.co).z
-                for v in primary_body.data.vertices
-                for g in v.groups
-                if g.group == idx and g.weight >= 0.65
-            ]
-            if len(hzs) >= 20:
-                head_h = float(max(hzs) - min(hzs))
-    if head_h < 0.05 and head_bn:
-        hb = arm.data.bones[head_bn]
-        head_h = float(((arm.matrix_world @ hb.tail_local) - (arm.matrix_world @ hb.head_local)).length) * 1.42
-    if head_h < 0.05:
-        head_h = height_m / 6.5
-    heads_tall = height_m / max(1e-4, head_h)
+            for label, u_cands, l_cands in (
+                ("L", ("UpperArm.L", "upperarm_l"), ("LowerArm.L", "lowerarm_l")),
+                ("R", ("UpperArm.R", "upperarm_r"), ("LowerArm.R", "lowerarm_r")),
+            ):
+                u_bn = _find_bone_name(arm, u_cands)
+                l_bn = _find_bone_name(arm, l_cands)
+                if not u_bn or not l_bn:
+                    continue
+                vu = primary_body.vertex_groups.get(u_bn)
+                vl = primary_body.vertex_groups.get(l_bn)
+                if not vu or not vl:
+                    continue
+                p_sh = arm.matrix_world @ arm.data.bones[u_bn].head_local
+                p_wr = arm.matrix_world @ arm.data.bones[l_bn].tail_local
+                axis = (p_wr - p_sh)
+                if axis.length < 1e-4:
+                    continue
+                axis.normalize()
+                projs: list[float] = []
+                iu, il = vu.index, vl.index
+                for v in primary_body.data.vertices:
+                    wu = 0.0
+                    wl = 0.0
+                    for g in v.groups:
+                        if g.group == iu:
+                            wu = g.weight
+                        elif g.group == il:
+                            wl = g.weight
+                    if wu > 0.08 and wl > 0.08:
+                        projs.append(float(((mw @ v.co) - p_sh).dot(axis)))
+                if projs:
+                    band = max(projs) - min(projs)
+                    elbow_bands[label] = _safe_float(band)
+                    if band > 0.11:
+                        elbow_ok = False
+                        issues.append(f"elbow_weight_band_{label}={band:.3f}m > 0.11m (rubber-band elbow blend)")
 
-    issues: list[str] = []
-    heads_ok = 5.6 <= heads_tall <= 7.4
-    if not heads_ok:
-        issues.append(f"heads_tall={heads_tall:.2f} outside [5.6, 7.4]")
-
-    # Hand-to-head ratio across all visible meshes (catches oven-mitt gloves)
-    hand_spans: list[float] = []
-    for side_cands in (("Hand.L", "hand_l"), ("Hand.R", "hand_r")):
-        h_bn = _find_bone_name(arm, side_cands)
-        if not h_bn:
-            continue
-        pts: list[Vector] = []
+        # Sheath Z check (catches sheaths hanging down by knees/shins)
+        sheath_checks = []
+        sheath_ok = True
         for o in objs:
+            if "sheath" in o.name.lower():
+                _, omax, ok = _world_aabb([o])
+                if ok:
+                    ratio = float((omax.z - mins.z) / height_m)
+                    s_pass = 0.42 <= ratio <= 0.72
+                    if not s_pass:
+                        sheath_ok = False
+                        issues.append(f"{o.name} max_z/height={ratio:.2f} outside [0.42, 0.72]")
+                    sheath_checks.append({"mesh": o.name, "max_z_ratio": _safe_float(ratio), "passed": s_pass})
+
+        # Check A: Spine uprightness on idle_short (<= 8.0 deg) and walk (<= 12.0 deg)
+        hips_bn = _find_bone_name(arm, ("Hips", "pelvis", "hips"))
+        chest_bn = _find_bone_name(arm, ("UpperChest", "Chest", "spine_03", "spine_02"))
+        spine_lean_deg: dict[str, float] = {}
+        spine_lean_ok = True
+        if hips_bn and chest_bn:
+            for clip_name, limit_deg in (("idle_short", 8.0), ("walk", 12.0)):
+                act = bpy.data.actions.get(clip_name)
+                if act is None:
+                    continue
+                arm.animation_data_create()
+                arm.animation_data.action = act
+                frames = _sample_action_frames(act, 8)
+                max_deg = 0.0
+                for f in frames:
+                    scene.frame_set(f)
+                    p_h = _get_bone_world_pos(arm, hips_bn)
+                    p_c = _get_bone_world_pos(arm, chest_bn)
+                    if p_h is None or p_c is None:
+                        continue
+                    vec = p_c - p_h
+                    if vec.length < 1e-4:
+                        continue
+                    cos_z = max(-1.0, min(1.0, vec.normalized().z))
+                    deg = math.degrees(math.acos(cos_z))
+                    if deg > max_deg:
+                        max_deg = deg
+                spine_lean_deg[clip_name] = _safe_float(max_deg)
+                if max_deg > limit_deg:
+                    spine_lean_ok = False
+                    issues.append(f"spine_lean_deg[{clip_name}]={max_deg:.2f}deg > {limit_deg:.1f}deg")
+
+        # Check B: Idle foot stability on idle_short and idle_long (<= 0.030 m)
+        idle_foot_drift_m: dict[str, float] = {}
+        idle_foot_ok = True
+        for clip_name in ("idle_short", "idle_long"):
+            act = bpy.data.actions.get(clip_name)
+            if act is None or (not ankle_l and not ankle_r):
+                continue
+            arm.animation_data_create()
+            arm.animation_data.action = act
+            frames = _sample_action_frames(act, 16)
+            base_pos: dict[str, Vector] = {}
+            max_drift = 0.0
+            for idx, f in enumerate(frames):
+                scene.frame_set(f)
+                for bn in (ankle_l, ankle_r):
+                    if not bn:
+                        continue
+                    pos = _get_bone_world_pos(arm, bn)
+                    if pos is None:
+                        continue
+                    if idx == 0:
+                        base_pos[bn] = pos.copy()
+                    elif bn in base_pos:
+                        d = (pos - base_pos[bn]).length
+                        if d > max_drift:
+                            max_drift = d
+            idle_foot_drift_m[clip_name] = _safe_float(max_drift)
+            if max_drift > 0.030:
+                idle_foot_ok = False
+                issues.append(f"idle_foot_drift_m[{clip_name}]={max_drift:.4f}m > 0.030m")
+
+        # Check C: Garment attachment gap (belt inner ring <= 0.030 m, cape top row <= 0.035 m)
+        garment_attachment_gap_m: dict[str, float] = {}
+        garment_gap_ok = True
+        idle_act = bpy.data.actions.get("idle_short")
+        if idle_act is not None:
+            arm.animation_data_create()
+            arm.animation_data.action = idle_act
+            scene.frame_set(int(idle_act.frame_range[0]))
+        else:
+            scene.frame_set(prev_frame)
+        bpy.context.view_layer.update()
+        deps = bpy.context.evaluated_depsgraph_get()
+
+        torso_kws = ("tunic", "jerkin", "shirt", "robe", "armor", "skin", "body", "hero")
+        exclude_kws = ("belt", "cape", "cloak", "hood", "weapon", "sheath", "eye")
+        torso_verts: list[Vector] = []
+        torso_polys: list[tuple[int, ...]] = []
+        for o in _visible_renderable_objs():
             if o.type != "MESH" or o.data is None:
                 continue
-            vg = o.vertex_groups.get(h_bn)
-            if vg is None:
+            nl = o.name.lower()
+            if any(k in nl for k in exclude_kws) or not any(k in nl for k in torso_kws):
                 continue
-            idx = vg.index
-            mw = o.matrix_world
-            for v in o.data.vertices:
-                for g in v.groups:
-                    if g.group == idx and g.weight >= 0.5:
-                        pts.append(mw @ v.co)
-                        break
-        if len(pts) >= 4:
-            span = max(
-                max(p.x for p in pts) - min(p.x for p in pts),
-                max(p.y for p in pts) - min(p.y for p in pts),
-                max(p.z for p in pts) - min(p.z for p in pts),
-            )
-            hand_spans.append(float(span))
-    hand_to_head_ratio = (max(hand_spans) / max(1e-4, head_h)) if hand_spans else 0.0
-    hand_ok = (hand_to_head_ratio <= 1.08) if hand_spans else True
-    if not hand_ok:
-        issues.append(f"hand_to_head_ratio={hand_to_head_ratio:.2f} > 1.08 (oversized hands/gloves)")
+            ev = o.evaluated_get(deps)
+            mesh = ev.to_mesh()
+            try:
+                mw = ev.matrix_world
+                offset = len(torso_verts)
+                torso_verts.extend(mw @ v.co for v in mesh.vertices)
+                for poly in mesh.polygons:
+                    if len(poly.vertices) >= 3:
+                        torso_polys.append(tuple(offset + vi for vi in poly.vertices))
+            finally:
+                ev.to_mesh_clear()
 
-    # Stance ratio: ankle separation / shoulder separation (catches bow-legged stances)
-    ankle_l = _find_bone_name(arm, ("Foot.L", "foot_l"))
-    ankle_r = _find_bone_name(arm, ("Foot.R", "foot_r"))
-    shld_l = _find_bone_name(arm, ("UpperArm.L", "upperarm_l"))
-    shld_r = _find_bone_name(arm, ("UpperArm.R", "upperarm_r"))
-    stance_ratio = 0.0
-    stance_ok = True
-    if ankle_l and ankle_r and shld_l and shld_r:
-        ax = abs((arm.matrix_world @ arm.data.bones[ankle_l].head_local).x - (arm.matrix_world @ arm.data.bones[ankle_r].head_local).x)
-        sx = abs((arm.matrix_world @ arm.data.bones[shld_l].head_local).x - (arm.matrix_world @ arm.data.bones[shld_r].head_local).x)
-        stance_ratio = ax / max(1e-4, sx)
-        stance_ok = stance_ratio <= 0.65
-        if not stance_ok:
-            issues.append(f"stance_ratio={stance_ratio:.2f} > 0.65 (bow-legged stance)")
+        torso_bvh = BVHTree.FromPolygons(torso_verts, torso_polys) if (torso_verts and torso_polys) else None
+        if torso_bvh is not None:
+            belt_objs = [o for o in _visible_renderable_objs() if o.type == "MESH" and "belt" in o.name.lower()]
+            if belt_objs:
+                b_pts: list[Vector] = []
+                for o in belt_objs:
+                    ev = o.evaluated_get(deps)
+                    mesh = ev.to_mesh()
+                    try:
+                        mw = ev.matrix_world
+                        b_pts.extend(mw @ v.co for v in mesh.vertices)
+                    finally:
+                        ev.to_mesh_clear()
+                if b_pts:
+                    med_z = _percentile([p.z for p in b_pts], 0.5)
+                    band_pts = [p for p in b_pts if abs(p.z - med_z) <= 0.055]
+                    if band_pts:
+                        cx = sum(p.x for p in band_pts) / len(band_pts)
+                        cy = sum(p.y for p in band_pts) / len(band_pts)
+                        sectors: list[list[float]] = [[] for _ in range(8)]
+                        for p in band_pts:
+                            ang = math.atan2(p.y - cy, p.x - cx)
+                            s_idx = int(((ang + math.pi) / (2.0 * math.pi)) * 8.0) % 8
+                            _loc, _norm, _fidx, dist = torso_bvh.find_nearest(p)
+                            if dist is not None:
+                                sectors[s_idx].append(float(dist))
+                        sector_vals = [_percentile(s, 0.15) for s in sectors if s]
+                        if sector_vals:
+                            belt_gap = max(sector_vals)
+                            garment_attachment_gap_m["belt_inner_gap_m"] = _safe_float(belt_gap)
+                            if belt_gap > 0.030:
+                                garment_gap_ok = False
+                                issues.append(f"belt_inner_gap_m={belt_gap:.4f}m > 0.030m")
 
-    # Elbow weight transition band width (catches smeared rubber-band ARMATURE_AUTO weights)
-    elbow_bands: dict[str, float] = {}
-    elbow_ok = True
-    if primary_body is not None:
-        mw = primary_body.matrix_world
-        for label, u_cands, l_cands in (
-            ("L", ("UpperArm.L", "upperarm_l"), ("LowerArm.L", "lowerarm_l")),
-            ("R", ("UpperArm.R", "upperarm_r"), ("LowerArm.R", "lowerarm_r")),
-        ):
-            u_bn = _find_bone_name(arm, u_cands)
-            l_bn = _find_bone_name(arm, l_cands)
-            if not u_bn or not l_bn:
-                continue
-            vu = primary_body.vertex_groups.get(u_bn)
-            vl = primary_body.vertex_groups.get(l_bn)
-            if not vu or not vl:
-                continue
-            p_sh = arm.matrix_world @ arm.data.bones[u_bn].head_local
-            p_wr = arm.matrix_world @ arm.data.bones[l_bn].tail_local
-            axis = (p_wr - p_sh)
-            if axis.length < 1e-4:
-                continue
-            axis.normalize()
-            projs: list[float] = []
-            iu, il = vu.index, vl.index
-            for v in primary_body.data.vertices:
-                wu = 0.0
-                wl = 0.0
-                for g in v.groups:
-                    if g.group == iu:
-                        wu = g.weight
-                    elif g.group == il:
-                        wl = g.weight
-                if wu > 0.08 and wl > 0.08:
-                    projs.append(float(((mw @ v.co) - p_sh).dot(axis)))
-            if projs:
-                band = max(projs) - min(projs)
-                elbow_bands[label] = _safe_float(band)
-                if band > 0.11:
-                    elbow_ok = False
-                    issues.append(f"elbow_weight_band_{label}={band:.3f}m > 0.11m (rubber-band elbow blend)")
+            cape_objs = [
+                o for o in _visible_renderable_objs()
+                if o.type == "MESH"
+                and ("cape" in o.name.lower() or "cloak" in o.name.lower())
+                and "hood" not in o.name.lower()
+                and "capelet" not in o.name.lower()
+            ]
+            if cape_objs:
+                c_pts: list[Vector] = []
+                for o in cape_objs:
+                    ev = o.evaluated_get(deps)
+                    mesh = ev.to_mesh()
+                    try:
+                        mw = ev.matrix_world
+                        c_pts.extend(mw @ v.co for v in mesh.vertices)
+                    finally:
+                        ev.to_mesh_clear()
+                if c_pts:
+                    z_max = max(p.z for p in c_pts)
+                    top_pts = [p for p in c_pts if p.z >= z_max - 0.035]
+                    dists: list[float] = []
+                    for p in top_pts:
+                        _loc, _norm, _fidx, dist = torso_bvh.find_nearest(p)
+                        if dist is not None:
+                            dists.append(float(dist))
+                    if dists:
+                        cape_gap = _percentile(dists, 0.75) if len(dists) >= 4 else max(dists)
+                        garment_attachment_gap_m["cape_top_gap_m"] = _safe_float(cape_gap)
+                        if cape_gap > 0.035:
+                            garment_gap_ok = False
+                            issues.append(f"cape_top_gap_m={cape_gap:.4f}m > 0.035m")
 
-    # Sheath Z check (catches sheaths hanging down by knees/shins)
-    sheath_checks = []
-    sheath_ok = True
-    for o in objs:
-        if "sheath" in o.name.lower():
-            _, omax, ok = _world_aabb([o])
-            if ok:
-                ratio = float((omax.z - mins.z) / height_m)
-                s_pass = 0.42 <= ratio <= 0.72
-                if not s_pass:
-                    sheath_ok = False
-                    issues.append(f"{o.name} max_z/height={ratio:.2f} outside [0.42, 0.72]")
-                sheath_checks.append({"mesh": o.name, "max_z_ratio": _safe_float(ratio), "passed": s_pass})
-
-    passed = heads_ok and hand_ok and stance_ok and elbow_ok and sheath_ok
-    return {
-        "passed": passed,
-        "height_m": _safe_float(height_m),
-        "head_height_m": _safe_float(head_h),
-        "heads_tall": _safe_float(heads_tall),
-        "heads_ok": heads_ok,
-        "hand_to_head_ratio": _safe_float(hand_to_head_ratio),
-        "hand_ok": hand_ok,
-        "stance_ratio": _safe_float(stance_ratio),
-        "stance_ok": stance_ok,
-        "elbow_weight_band_m": elbow_bands,
-        "elbow_ok": elbow_ok,
-        "sheath_socket_check": sheath_checks,
-        "sheath_ok": sheath_ok,
-        "issues": issues,
-    }
+        passed = (
+            heads_ok
+            and hand_ok
+            and stance_ok
+            and elbow_ok
+            and sheath_ok
+            and spine_lean_ok
+            and idle_foot_ok
+            and garment_gap_ok
+        )
+        return {
+            "passed": passed,
+            "height_m": _safe_float(height_m),
+            "head_height_m": _safe_float(head_h),
+            "heads_tall": _safe_float(heads_tall),
+            "heads_ok": heads_ok,
+            "hand_to_head_ratio": _safe_float(hand_to_head_ratio),
+            "hand_ok": hand_ok,
+            "stance_ratio": _safe_float(stance_ratio),
+            "stance_ok": stance_ok,
+            "elbow_weight_band_m": elbow_bands,
+            "elbow_ok": elbow_ok,
+            "sheath_socket_check": sheath_checks,
+            "sheath_ok": sheath_ok,
+            "spine_lean_deg": spine_lean_deg,
+            "spine_lean_ok": spine_lean_ok,
+            "idle_foot_drift_m": idle_foot_drift_m,
+            "idle_foot_ok": idle_foot_ok,
+            "garment_attachment_gap_m": garment_attachment_gap_m,
+            "garment_gap_ok": garment_gap_ok,
+            "issues": issues,
+        }
+    finally:
+        if arm is not None and arm.animation_data is not None:
+            arm.animation_data.action = prev_action
+        scene.frame_set(prev_frame)
 
 
 DISPATCH = {
@@ -1073,6 +1565,7 @@ DISPATCH = {
     "render_closeup": handle_render_closeup,
     "render_turntable": handle_render_turntable,
     "render_anim_contact_sheet": handle_render_anim_contact_sheet,
+    "render_character_qa_dossier": handle_render_character_qa_dossier,
     "check_clipping": handle_check_clipping,
     "inspect_foot_contact": handle_inspect_foot_contact,
     "inspect_weights": handle_inspect_weights,

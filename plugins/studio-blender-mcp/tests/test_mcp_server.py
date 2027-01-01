@@ -74,7 +74,8 @@ def main() -> None:
         tools_resp = client.send("tools/list")
         assert tools_resp is not None
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-        assert len(tool_names) == 16, f"Expected 16 tools, got {len(tool_names)}: {tool_names}"
+        assert len(tool_names) == 17, f"Expected 17 tools, got {len(tool_names)}: {tool_names}"
+        assert "render_character_qa_dossier" in tool_names, f"Missing render_character_qa_dossier in {tool_names}"
         print(f"[PASS] tools/list -> {len(tool_names)} tools")
 
         conn, err = client.call_tool("session_connect", {"mode": "headless"})
@@ -129,7 +130,22 @@ def main() -> None:
 
         aud, err = client.call_tool("audit_character_rig")
         assert not err and "heads_tall" in aud and "stance_ratio" in aud, aud
-        print(f"[PASS] audit_character_rig -> passed={aud['passed']}, heads={aud['heads_tall']}, hand={aud['hand_to_head_ratio']}, stance={aud['stance_ratio']}, issues={aud['issues']}")
+        for key in ("spine_lean_deg", "idle_foot_drift_m", "garment_attachment_gap_m", "spine_lean_ok", "idle_foot_ok", "garment_gap_ok"):
+            assert key in aud, f"Missing {key} in audit_character_rig output: {aud}"
+        print(
+            f"[PASS] audit_character_rig -> passed={aud['passed']}, heads={aud['heads_tall']}, "
+            f"hand={aud['hand_to_head_ratio']}, stance={aud['stance_ratio']}, "
+            f"lean={aud['spine_lean_deg']}, foot_drift={aud['idle_foot_drift_m']}, "
+            f"gaps={aud['garment_attachment_gap_m']}, issues={aud['issues']}"
+        )
+
+        dossier_dir = OUT_DIR / "dossier"
+        dos, err = client.call_tool("render_character_qa_dossier", {"output_dir": str(dossier_dir), "tile_size": 220, "samples": 8})
+        assert not err and dos.get("status") == "ok", dos
+        for sheet_name in ("01_turnaround_clay_vs_zone.png", "02_closeups_6panel.png", "03_locomotion.png", "04_actions.png"):
+            sp = dossier_dir / sheet_name
+            assert sp.exists() and sp.stat().st_size > 1000, f"Missing or empty dossier sheet: {sp}"
+        print(f"[PASS] render_character_qa_dossier -> 4 sheets in {dossier_dir.name}")
 
         fc, err = client.call_tool("inspect_foot_contact", {"action_name": "walk"})
         assert not err and fc["recommended_stride_extra"] > 0.1, fc

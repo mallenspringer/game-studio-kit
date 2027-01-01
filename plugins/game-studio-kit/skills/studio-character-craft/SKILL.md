@@ -27,10 +27,12 @@ Start from `game-studio-kit/assets/character_kit/base_meshes/` (`heroic_male_bas
 - `author_shared_clips(arm)` → 9 NLA-pushed clips + `studio_stride_walk` / `studio_stride_run` glTF extras, plus class-specific `idle_long` / `battle_intro`.
 
 ## 5. Mandatory `studio-blender-mcp` QA Gates
-1. `inspect_weights(max_influences=4)` → `0` unweighted verts, `0` over 4 influences.
-2. `check_clipping` on `walk` and `run` → `0` colliding frames for cape vs body/armor/legs.
-3. `inspect_foot_contact` on `walk` and `run` → `passed: true`.
-4. Visually inspect `render_turntable`, `render_closeup(face/hair/boots)`, and `render_anim_contact_sheet(walk/run/slash)` with `read_file` before committing.
+1. `audit_character_rig()` → all 8 geometric checks passing (`heads_tall` in `5.6..7.4`, `hand_to_head_ratio <= 1.08`, `stance_ratio <= 0.65`, `elbow_weight_band_m <= 0.11`, sheath Z in `0.42..0.72`, `spine_lean_deg` `<= 8°` idle / `<= 12°` walk, `idle_foot_drift_m <= 0.03m`, `garment_attachment_gap_m` belt `<= 0.03m` & cape top `<= 0.035m`).
+2. `inspect_weights(max_influences=4)` → `0` unweighted verts, `0` over 4 influences.
+3. `check_clipping(auto_pairs=True)` on `walk` and `run` → `0` colliding frames for cape vs body/armor/legs.
+4. `inspect_foot_contact` on `walk` and `run` → `passed: true`.
+5. `render_character_qa_dossier(output_dir=...)` → visually inspect all 4 standardized sheets (`01_turnaround_clay_vs_zone.png`, `02_closeups_6panel.png`, `03_locomotion.png`, `04_actions.png`) with `read_file` against the orthographic reference.
+6. **Multi-Pass Loop & Zero-Unverified-Edits Rule:** Run 2–3 critique-and-fix passes across both the Blender QA dossier and in-engine Godot captures before committing. Never make geometry, weight, or animation edits after the last QA dossier without re-rendering and re-inspecting.
 
 ## 6. Unscaled Godot 4.7 Export
 Export with `export_apply=False`, `export_skins=True`, `export_extras=True`, `export_animations=True`, `export_animation_mode="NLA_TRACKS"`, `export_yup=True`. Never rescale the armature in Godot (`SpringBoneSimulator3D` requires `Vector3.One` across the ancestor chain).
