@@ -344,16 +344,20 @@ def create_mpfb_heroic_rigged_base_with_assets(
     # Now clean helper geometry & unused non-bone vertex groups
     _remove_helper_geometry_and_groups(body)
 
-    # Measure bare body bounds and uniformly rescale body + assets + eyes + armature to target_height
+    # Measure bare body bounds and center origin on pelvis XY so spine sits cleanly at (0, 0), feet at Z = 0
     bpy.context.view_layer.update()
     mins, maxs = _world_aabb([body])
     raw_h = max(0.05, maxs.z - mins.z)
     scale = target_height / raw_h
-    origin = Vector(((mins.x + maxs.x) * 0.5, (mins.y + maxs.y) * 0.5, mins.z))
 
     # Detach temporarily to avoid double-transforming vertices
     arm_mw = arm_obj.matrix_world.copy()
     body_mw = body.matrix_world.copy()
+    if "pelvis" in arm_obj.data.bones:
+        pelvis_w = arm_mw @ arm_obj.data.bones["pelvis"].head_local
+        origin = Vector((pelvis_w.x, pelvis_w.y, mins.z))
+    else:
+        origin = Vector(((mins.x + maxs.x) * 0.5, (mins.y + maxs.y) * 0.5, mins.z))
     body.parent = None
     body.matrix_world = Matrix.Identity(4)
     for v in body.data.vertices:
@@ -398,15 +402,20 @@ def create_mpfb_heroic_rigged_base_with_assets(
         if old_name in eb:
             eb[old_name].name = new_name
 
-    # Add 3x4 Cape Bone Grid behind shoulders/scapulae
+    # Add 3x4 Cape Bone Grid anchored flush to the upper back / shoulder blades
     if add_cape_bones and "UpperChest" in eb and "Shoulder.L" in eb and "Shoulder.R" in eb:
         sh_l = eb["UpperArm.L"].head.copy() if "UpperArm.L" in eb else Vector((0.15, 0.0, 1.24))
         sh_r = eb["UpperArm.R"].head.copy() if "UpperArm.R" in eb else Vector((-0.15, 0.0, 1.24))
-        shld_z = (sh_l.z + sh_r.z) * 0.5 + 0.035
-        back_y_top = max(sh_l.y, sh_r.y) + 0.145
+        shld_z = (sh_l.z + sh_r.z) * 0.5 + 0.025
+        back_pts = [
+            v.co.y for v in body.data.vertices
+            if abs(v.co.x) <= 0.14 and abs(v.co.z - shld_z) <= 0.05
+        ]
+        body_back_y = max(back_pts) if back_pts else max(sh_l.y, sh_r.y) + 0.06
+        back_y_top = body_back_y + 0.016
         cape_cols = (("L", 0.125), ("C", 0.0), ("R", -0.125))
         row_zs = [shld_z - i * 0.215 for i in range(5)]
-        row_ys = [back_y_top + i * 0.046 for i in range(5)]
+        row_ys = [back_y_top + i * 0.036 for i in range(5)]
         for col_name, cx in cape_cols:
             prev = "UpperChest"
             for ri in range(4):
@@ -422,31 +431,50 @@ def create_mpfb_heroic_rigged_base_with_assets(
     # Add tail-anchored sockets (Blender parent_type="BONE" attaches child at bone TAIL!)
     if add_socket_bones and "Hips" in eb:
         pelvis_h = eb["Hips"].head.copy()
+        waist_pts = [
+            v.co for v in body.data.vertices
+            if abs(v.co.z - (pelvis_h.z + 0.04)) <= 0.035 and abs(v.co.x) <= 0.22
+        ]
+        waist_rx = max((abs(p.x) for p in waist_pts), default=0.140)
+        waist_cy = (sum(p.y for p in waist_pts) / len(waist_pts)) if waist_pts else pelvis_h.y
+
         for side, sfx in (("l", "L"), ("r", "R")):
             sx = 1.0 if side == "l" else -1.0
             hand_bn = f"Hand.{sfx}"
             mid_bn = f"middle_01_{side}"
+            idx_bn = f"index_01_{side}"
+            pnk_bn = f"pinky_01_{side}"
             if hand_bn in eb:
-                hh = eb[hand_bn].head.copy()
-                if mid_bn in eb:
-                    palm = hh + (eb[mid_bn].head - hh) * 0.55
+                p_wri = eb[hand_bn].head.copy()
+                p_mid = eb[mid_bn].head.copy() if mid_bn in eb else eb[hand_bn].tail.copy()
+                f_axis = p_mid - p_wri
+                f_axis = f_axis.normalized() if f_axis.length > 1e-5 else Vector((0.0, -1.0, 0.0))
+
+                if idx_bn in eb and pnk_bn in eb:
+                    g_axis = eb[idx_bn].head - eb[pnk_bn].head
+                    g_axis = g_axis.normalized() if g_axis.length > 1e-5 else Vector((0.0, -1.0, 0.0))
                 else:
-                    palm = hh + (eb[hand_bn].tail - hh) * 0.55
+                    g_axis = Vector((0.0, -1.0, 0.0))
+
+                palm_n = f_axis.cross(g_axis) if side == "l" else g_axis.cross(f_axis)
+                palm_n = palm_n.normalized() if palm_n.length > 1e-5 else Vector((-sx, 0.0, 0.0))
+                grip_center = p_wri + (p_mid - p_wri) * 0.85 + palm_n * 0.022
+
                 ws = eb.new(f"WeaponSocket.{sfx}")
-                # Tail sits at palm center; bone +Y points forward (-Y world)
-                ws.head = palm + Vector((0.0, 0.035, 0.0))
-                ws.tail = palm
-                ws.align_roll(Vector((0.0, 0.0, 1.0)))
+                # Tail sits inside the closed-fist palm pocket; bone +Y points pinky -> index/thumb (blade forward)
+                ws.tail = grip_center
+                ws.head = grip_center - g_axis * 0.040
+                ws.align_roll(f_axis)
                 ws.parent = eb[hand_bn]
                 ws.use_connect = False
                 ws.use_deform = False
 
             ss = eb.new(f"SheathSocket.{sfx}")
-            # Tail sits at outer hip/belt (z/height ~0.52-0.55); bone +Y points down-and-slightly-back
-            belt_pos = pelvis_h + Vector((sx * 0.165, 0.015, -0.025))
-            ss.head = belt_pos + Vector((0.0, -0.015, 0.045))
+            # Tail sits at outer hip/belt; bone +Y points cleanly downward with a subtle ~12 deg backward cant
+            belt_pos = Vector((sx * (waist_rx + 0.022), waist_cy + 0.012, pelvis_h.z + 0.035))
             ss.tail = belt_pos
-            ss.align_roll(Vector((0.0, 0.0, 1.0)))
+            ss.head = belt_pos + Vector((0.0, -0.010, 0.048))
+            ss.align_roll(Vector((sx, 0.0, 0.0)))
             ss.parent = eb["Hips"]
             ss.use_connect = False
             ss.use_deform = False

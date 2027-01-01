@@ -62,6 +62,10 @@ for _side_ual, _side_mpfb in (("L", "l"), ("R", "r")):
         for _i in ("01", "02", "03"):
             UAL_TO_CANONICAL_BONES[f"DEF-{_f_ual}.{_i}.{_side_ual}"] = f"{_f_mpfb}_{_i}_{_side_mpfb}"
 
+# Axial bones keep identity rest-direction alignment so Quaternius forward pelvis tilt
+# never adds a permanent forward hunch to Hips/spine/neck/head.
+AXIAL_IDENTITY_BONES = {"Hips", "Spine", "Chest", "UpperChest", "Neck", "Head"}
+
 # Default JobTower clip mapping (target action name -> (source UAL action, in_place_y, cape_trail_deg))
 DEFAULT_CLIP_MAP: dict[str, tuple[str, bool, float]] = {
     "idle_short": ("Idle_Loop", True, 2.0),
@@ -210,12 +214,15 @@ def retarget_quaternius_clips(
         dr = (dst_arm.matrix_world.to_3x3() @ db.matrix_local.to_3x3()).to_quaternion().normalized()
         src_rest_q[s_bn] = sr
         dst_rest_q[d_bn] = dr
-        d_src = (src_arm.matrix_world.to_3x3() @ (sb.tail_local - sb.head_local))
-        d_dst = (dst_arm.matrix_world.to_3x3() @ (db.tail_local - db.head_local))
-        if d_src.length > 1e-5 and d_dst.length > 1e-5:
-            q_align_map[d_bn] = d_dst.normalized().rotation_difference(d_src.normalized())
-        else:
+        if d_bn in AXIAL_IDENTITY_BONES:
             q_align_map[d_bn] = Quaternion((1.0, 0.0, 0.0, 0.0))
+        else:
+            d_src = (src_arm.matrix_world.to_3x3() @ (sb.tail_local - sb.head_local))
+            d_dst = (dst_arm.matrix_world.to_3x3() @ (db.tail_local - db.head_local))
+            if d_src.length > 1e-5 and d_dst.length > 1e-5:
+                q_align_map[d_bn] = d_dst.normalized().rotation_difference(d_src.normalized())
+            else:
+                q_align_map[d_bn] = Quaternion((1.0, 0.0, 0.0, 0.0))
 
     src_hip_rest = src_arm.matrix_world @ src_arm.data.bones["DEF-hips"].head_local
     dst_hip_rest = dst_arm.matrix_world @ dst_arm.data.bones["Hips"].head_local

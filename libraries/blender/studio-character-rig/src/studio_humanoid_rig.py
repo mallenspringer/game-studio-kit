@@ -326,17 +326,33 @@ def build_and_skin_cape(
     landmarks: dict[str, Vector],
     min_clearance_m: float = 0.042,
     material: bpy.types.Material | None = None,
+    tunic_obj: bpy.types.Object | None = None,
 ) -> bpy.types.Object:
-    """Create a 12x12 quad draped cape guaranteed clear of the body mesh, skinned to 3x4 cape bones."""
-    shld_z = (landmarks["shld_L"].z + landmarks["shld_R"].z) * 0.5 + 0.035
+    """Create a 12x12 quad draped cape anchored flush to the upper back, skinned to 3x4 cape bones."""
+    surface_obj = tunic_obj if tunic_obj is not None else body_obj
+    surface_inv = surface_obj.matrix_world.inverted()
+    surface_mw = surface_obj.matrix_world
+    shld_z = (landmarks["shld_L"].z + landmarks["shld_R"].z) * 0.5 + 0.025
     cols = 12
     rows = 12
-    half_w_top = 0.140
-    half_w_bot = 0.30
+    half_w_top = 0.145
+    half_w_bot = 0.295
     length = 0.88
-    back_y_top = max(landmarks["shld_L"].y, landmarks["shld_R"].y) + 0.175
 
-    body_inv = body_obj.matrix_world.inverted()
+    # Measure upper-back Y across the shoulder line so row 0 hugs the back/tunic (tucked under hood capelet hem)
+    top_y_by_col: list[float] = []
+    for c in range(cols + 1):
+        u = (c / cols) * 2.0 - 1.0
+        x = u * half_w_top
+        hit, loc, _nrm, _ = surface_obj.closest_point_on_mesh(surface_inv @ Vector((x, 0.45, shld_z)))
+        if hit:
+            wloc = surface_mw @ loc
+            top_y_by_col.append(float(wloc.y) + 0.012)
+        else:
+            top_y_by_col.append(max(landmarks["shld_L"].y, landmarks["shld_R"].y) + 0.085)
+
+    back_y_anchor = max(top_y_by_col) if top_y_by_col else 0.11
+
     bm = bmesh.new()
     uv_layer = bm.loops.layers.uv.new("UVMap")
     grid_verts = []
@@ -345,21 +361,22 @@ def build_and_skin_cape(
         row_list = []
         hw = half_w_top + (half_w_bot - half_w_top) * (v ** 0.85)
         z = shld_z - v * length
-        base_y = back_y_top + v * 0.195 + math.sin(v * math.pi) * 0.035
+        clr = 0.012 + (min_clearance_m - 0.012) * min(1.0, v / 0.28)
         for c in range(cols + 1):
             u = (c / cols) * 2.0 - 1.0  # -1..+1
             x = u * hw
-            pleat = math.sin(u * math.pi * 3.0) * (0.008 + 0.018 * v)
-            curve_wrap = (u * u) * -0.022 * (1.0 - 0.5 * v)
+            pleat = math.sin(u * math.pi * 3.0) * (0.004 + 0.018 * v)
+            curve_wrap = (u * u) * -0.018 * (1.0 - 0.5 * v)
+            y_top = top_y_by_col[c]
+            base_y = y_top * (1.0 - v) + (back_y_anchor + 0.165) * v + math.sin(v * math.pi) * 0.028
             pt = Vector((x, base_y + pleat + curve_wrap, z))
 
-            # Guarantee outward clearance from body mesh so collar & hem never poke through
-            hit, loc, nrm, _ = body_obj.closest_point_on_mesh(body_inv @ pt)
+            # Guarantee outward clearance from surface mesh (tight at collar, roomy at hips/legs)
+            hit, loc, _nrm, _ = surface_obj.closest_point_on_mesh(surface_inv @ pt)
             if hit:
-                wloc = body_obj.matrix_world @ loc
-                dist = (pt - wloc).length
-                if pt.y < wloc.y + min_clearance_m or dist < min_clearance_m:
-                    pt.y = max(pt.y, wloc.y + min_clearance_m)
+                wloc = surface_mw @ loc
+                if pt.y < wloc.y + clr:
+                    pt.y = wloc.y + clr
             row_list.append(bm.verts.new(pt))
         grid_verts.append(row_list)
 
@@ -414,29 +431,37 @@ def build_and_skin_cape(
         rf = row_pos - r0
         for c in range(cols + 1):
             vi = r * (cols + 1) + c
+            if r == 0:
+                # Collar stays 100% pinned to UpperChest under Godot SpringBoneSimulator3D
+                vg_chest.add([vi], 1.0, "REPLACE")
+                continue
+
             u = c / cols  # 0 (R/-X) .. 1 (L/+X)
             col_pos = (1.0 - u) * 2.0  # 0=L, 1=C, 2=R
             c0 = min(2, int(col_pos))
             c1 = min(2, c0 + 1)
             cf = col_pos - c0
 
-            if r == 0:
-                vg_chest.add([vi], 0.72, "REPLACE")
-                rem = 0.28
+            if r == 1:
+                vg_chest.add([vi], 0.55, "REPLACE")
+                rem = 0.45
+                raw = [
+                    (f"Cape_{col_names[c0]}_01", (1.0 - cf) * rem),
+                    (f"Cape_{col_names[c1]}_01", cf * rem),
+                ]
             else:
                 rem = 1.0
-
-            raw = [
-                (f"Cape_{col_names[c0]}_{r0 + 1:02d}", (1.0 - cf) * (1.0 - rf) * rem),
-                (f"Cape_{col_names[c1]}_{r0 + 1:02d}", cf * (1.0 - rf) * rem),
-                (f"Cape_{col_names[c0]}_{r1 + 1:02d}", (1.0 - cf) * rf * rem),
-                (f"Cape_{col_names[c1]}_{r1 + 1:02d}", cf * rf * rem),
-            ]
+                raw = [
+                    (f"Cape_{col_names[c0]}_{r0 + 1:02d}", (1.0 - cf) * (1.0 - rf) * rem),
+                    (f"Cape_{col_names[c1]}_{r0 + 1:02d}", cf * (1.0 - rf) * rem),
+                    (f"Cape_{col_names[c0]}_{r1 + 1:02d}", (1.0 - cf) * rf * rem),
+                    (f"Cape_{col_names[c1]}_{r1 + 1:02d}", cf * rf * rem),
+                ]
             merged: dict[str, float] = {}
             for bn, w in raw:
                 if w > 1e-4:
                     merged[bn] = merged.get(bn, 0.0) + w
-            limit_k = 3 if r == 0 else 4
+            limit_k = 3 if r == 1 else 4
             top = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)[:limit_k]
             s = sum(w for _, w in top)
             if s > 0:

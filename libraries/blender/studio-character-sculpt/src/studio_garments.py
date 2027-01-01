@@ -14,6 +14,7 @@ from typing import Callable
 import bmesh
 import bpy
 from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 
 
 def _make_mat(name: str, rgba: tuple[float, float, float, float], roughness: float = 0.56) -> bpy.types.Material:
@@ -487,89 +488,164 @@ def _add_flat_strap_strip(
     bm.faces.new(rings[-1])
 
 
+def _build_torso_bvh(surface_obj: bpy.types.Object, z_min: float = 0.68, z_max: float = 1.28, abs_x_max: float = 0.20) -> BVHTree | None:
+    """Build a torso-only world-space BVHTree so belt & baldric projections never snap onto arms."""
+    deps = bpy.context.evaluated_depsgraph_get()
+    ev = surface_obj.evaluated_get(deps)
+    mw = ev.matrix_world
+    verts: list[Vector] = []
+    polys: list[tuple[int, ...]] = []
+    vmap: dict[int, int] = {}
+    mesh = ev.to_mesh()
+    try:
+        for poly in mesh.polygons:
+            if len(poly.vertices) < 3:
+                continue
+            fc = mw @ poly.center
+            if abs(fc.x) > abs_x_max or fc.z < z_min or fc.z > z_max:
+                continue
+            p_idx = []
+            for vi in poly.vertices:
+                nv = vmap.get(vi)
+                if nv is None:
+                    nv = len(verts)
+                    vmap[vi] = nv
+                    verts.append(mw @ mesh.vertices[vi].co)
+                p_idx.append(nv)
+            polys.append(tuple(p_idx))
+    finally:
+        ev.to_mesh_clear()
+    if not verts or not polys:
+        return None
+    return BVHTree.FromPolygons(verts, polys)
+
+
 def build_belt_and_pouches(
     body_obj: bpy.types.Object,
     arm_obj: bpy.types.Object | None = None,
     return_trim: bool = False,
+    tunic_obj: bpy.types.Object | None = None,
 ):
-    """Waist belt, flat wide cross-chest & back baldric strap, dual hip pouches, coiled rope + buckles."""
+    """Conformal waist belt, flat cross-chest & back baldric terminating strictly at the belt, dual hip pouches, coiled rope + buckles."""
     bm = bmesh.new()
     bm_trim = bmesh.new()
 
+    surface_obj = tunic_obj if tunic_obj is not None else body_obj
+    surface_mw = surface_obj.matrix_world
+    torso_bvh = _build_torso_bvh(surface_obj, z_min=0.68, z_max=1.28, abs_x_max=0.20)
+
     belt_z = 0.855
-    belt_h = 0.046
-    segs = 36
-    rx, ry = 0.144, 0.110
+    belt_h = 0.044
+    segs = 40
+
+    waist_pts = [
+        surface_mw @ v.co
+        for v in surface_obj.data.vertices
+        if abs((surface_mw @ v.co).z - belt_z) <= 0.035 and abs((surface_mw @ v.co).x) <= 0.20
+    ]
+    waist_cx = (sum(p.x for p in waist_pts) / len(waist_pts)) if waist_pts else 0.0
+    waist_cy = (sum(p.y for p in waist_pts) / len(waist_pts)) if waist_pts else 0.0
+
+    def _proj_radial(ang: float, z: float, off: float = 0.005) -> tuple[Vector, Vector]:
+        d = Vector((math.cos(ang), math.sin(ang), 0.0)).normalized()
+        if torso_bvh is not None:
+            origin = Vector((waist_cx, waist_cy, z)) + d * 0.35
+            loc, nrm, _fidx, _dist = torso_bvh.ray_cast(origin, -d, 0.38)
+            if loc is not None and nrm is not None:
+                n_out = nrm.normalized()
+                if n_out.dot(d) < 0.0:
+                    n_out = -n_out
+                return loc + n_out * off, n_out
+            loc2, nrm2, _fidx2, _d2 = torso_bvh.find_nearest(Vector((waist_cx, waist_cy, z)) + d * 0.14)
+            if loc2 is not None and nrm2 is not None:
+                n_out = nrm2.normalized()
+                if n_out.dot(d) < 0.0:
+                    n_out = -n_out
+                return loc2 + n_out * off, n_out
+        return Vector((waist_cx + d.x * 0.142, waist_cy + d.y * 0.110, z)), d
 
     ring_bot = []
     ring_top = []
+    ring_mid_pts: list[Vector] = []
+    ring_mid_nrms: list[Vector] = []
     for i in range(segs):
         a = (i / segs) * math.tau
-        x = math.cos(a) * rx
-        y = math.sin(a) * ry - 0.006
-        ring_bot.append(bm.verts.new(Vector((x, y, belt_z - belt_h * 0.5))))
-        ring_top.append(bm.verts.new(Vector((x, y, belt_z + belt_h * 0.5))))
+        pb, _ = _proj_radial(a, belt_z - belt_h * 0.5, off=0.003)
+        pt, _ = _proj_radial(a, belt_z + belt_h * 0.5, off=0.003)
+        pm, nm = _proj_radial(a, belt_z, off=0.003)
+        ring_bot.append(bm.verts.new(pb))
+        ring_top.append(bm.verts.new(pt))
+        ring_mid_pts.append(pm)
+        ring_mid_nrms.append(nm)
     for i in range(segs):
         j = (i + 1) % segs
         bm.faces.new((ring_bot[i], ring_bot[j], ring_top[j], ring_top[i]))
 
-    # Contoured flat wide leather baldric wrapping over chest AND back
-    body_inv = body_obj.matrix_world.inverted()
-    body_mw = body_obj.matrix_world
-
-    def _proj_torso(px: float, py_probe: float, pz: float, off: float = 0.017) -> tuple[Vector, Vector]:
-        hit, loc, nrm, _ = body_obj.closest_point_on_mesh(body_inv @ Vector((px, py_probe, pz)))
-        if hit:
-            wp = body_mw @ loc
-            wn = (body_mw.to_3x3() @ nrm).normalized()
-            return wp + wn * off, wn
-        return Vector((px, -0.105 if py_probe < 0 else 0.105, pz)), Vector((0.0, -1.0 if py_probe < 0 else 1.0, 0.0))
+    # Contoured flat wide leather baldric wrapping over chest AND back, strictly terminating at belt_z
+    def _proj_torso(px: float, py_sign: float, pz: float, off: float = 0.011) -> tuple[Vector, Vector]:
+        if torso_bvh is not None:
+            origin = Vector((px, waist_cy + py_sign * 0.36, pz))
+            direction = Vector((0.0, -py_sign, 0.0))
+            loc, nrm, _fidx, _dist = torso_bvh.ray_cast(origin, direction, 0.42)
+            if loc is not None and nrm is not None:
+                n_out = nrm.normalized()
+                if n_out.y * py_sign < 0.0:
+                    n_out = -n_out
+                return loc + n_out * off, n_out
+            loc2, nrm2, _fidx2, _d2 = torso_bvh.find_nearest(Vector((px, waist_cy + py_sign * 0.12, pz)))
+            if loc2 is not None and nrm2 is not None:
+                n_out = nrm2.normalized()
+                if n_out.y * py_sign < 0.0:
+                    n_out = -n_out
+                return loc2 + n_out * off, n_out
+        return Vector((px, waist_cy + py_sign * 0.11, pz)), Vector((0.0, py_sign, 0.0))
 
     front_pts, front_nrms = [], []
     for k in range(12):
         t = k / 11.0
-        px = -0.118 + t * (0.120 - (-0.118))
-        pz = 1.215 - t * (1.215 - belt_z)
-        off = 0.013 if k == 0 else 0.017
-        wp, wn = _proj_torso(px, -0.28, pz, off=off)
+        px = (waist_cx - 0.105) + t * 0.215
+        pz = 1.205 - t * (1.205 - belt_z)
+        wp, wn = _proj_torso(px, -1.0, pz, off=0.011)
         front_pts.append(wp)
         front_nrms.append(wn)
-    _add_flat_strap_strip(bm, front_pts, front_nrms, width=0.036, thickness=0.007)
+    _add_flat_strap_strip(bm, front_pts, front_nrms, width=0.032, thickness=0.006)
 
     back_pts, back_nrms = [], []
     for k in range(12):
         t = k / 11.0
-        px = -0.118 + t * (0.120 - (-0.118))
-        pz = 1.215 - t * (1.215 - belt_z)
-        off = 0.013 if k == 0 else 0.017
-        wp, wn = _proj_torso(px, 0.28, pz, off=off)
+        px = (waist_cx - 0.105) + t * 0.215
+        pz = 1.205 - t * (1.205 - belt_z)
+        wp, wn = _proj_torso(px, 1.0, pz, off=0.011)
         back_pts.append(wp)
         back_nrms.append(wn)
-    _add_flat_strap_strip(bm, back_pts, back_nrms, width=0.036, thickness=0.007)
+    _add_flat_strap_strip(bm, back_pts, back_nrms, width=0.032, thickness=0.006)
 
     clasp_pt = front_pts[len(front_pts) // 2]
     clasp_nrm = front_nrms[len(front_nrms) // 2]
-    _add_beveled_box(bm_trim, clasp_pt + clasp_nrm * 0.006, (0.044, 0.012, 0.040), bevel=0.003)
+    _add_beveled_box(bm_trim, clasp_pt + clasp_nrm * 0.005, (0.040, 0.011, 0.036), bevel=0.003)
 
-    # Beveled front buckle
-    _add_beveled_box(bm_trim, Vector((0.0, -ry - 0.014, belt_z)), (0.060, 0.022, 0.056), bevel=0.005)
+    # Beveled front buckle anchored directly to front belt ring point (-pi/2)
+    bkl_pt, bkl_nrm = _proj_radial(-math.pi * 0.5, belt_z, off=0.013)
+    _add_beveled_box(bm_trim, bkl_pt + bkl_nrm * 0.004, (0.056, 0.018, 0.052), bevel=0.005)
 
-    # Dual hip pouches + metal flap clasps
-    for sx in (-1.0, 1.0):
-        _add_beveled_box(bm, Vector((sx * (rx + 0.020), 0.005, belt_z - 0.055)), (0.046, 0.072, 0.074), bevel=0.008)
-        _add_beveled_box(bm_trim, Vector((sx * (rx + 0.044), 0.005, belt_z - 0.038)), (0.010, 0.018, 0.018), bevel=0.002)
+    # Dual hip pouches + metal flap clasps anchored cleanly onto outer belt ring points (0, pi)
+    for ang in (0.0, math.pi):
+        hp_pt, hp_nrm = _proj_radial(ang, belt_z - 0.048, off=0.006)
+        _add_beveled_box(bm, hp_pt + hp_nrm * 0.008, (0.038, 0.062, 0.064), bevel=0.008)
+        _add_beveled_box(bm_trim, hp_pt + hp_nrm * 0.026 + Vector((0.0, 0.0, 0.016)), (0.010, 0.016, 0.016), bevel=0.002)
 
-    # Coiled grappling rope at right-rear hip
-    rope_c = Vector((-rx - 0.015, 0.065, belt_z - 0.045))
+    # Coiled grappling rope at right-rear hip anchored onto belt ring
+    rope_base, rope_nrm = _proj_radial(math.radians(150.0), belt_z - 0.040, off=0.014)
+    rope_c = rope_base + rope_nrm * 0.008
     for k in range(3):
-        off = k * 0.010
+        off = (k - 1) * 0.009
         segs_r = 20
         prev_p = None
         for i in range(segs_r + 1):
             a = (i / segs_r) * math.tau
-            p = rope_c + Vector((off, math.cos(a) * 0.044, math.sin(a) * 0.044))
+            p = rope_c + Vector((off, math.cos(a) * 0.040, math.sin(a) * 0.040))
             if prev_p is not None:
-                _add_tube(bm, prev_p, p, 0.0065, segs=6)
+                _add_tube(bm, prev_p, p, 0.006, segs=6)
             prev_p = p
 
     mesh = bpy.data.meshes.new("Belt_PouchesMesh" if return_trim else "Belt_GearMesh")
