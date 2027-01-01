@@ -317,63 +317,49 @@ def groom_hair_preset(
                     ),
                 )
     elif is_priestess:
-        # 1. Soft center-parted brow bangs framing both temples (eyes 100% open & readable)
+        # 1. Soft center-parted layered brow bangs (5 per side, eyes & cheeks 100% open & readable)
         for side in (-1.0, 1.0):
-            for j in range(4):
-                t = j / 3.0
-                rx = side * (0.06 + t * 0.22)
-                tx = side * (0.28 + t * 0.58)
-                tz = brow_z_rel + 0.06 - t * 0.18
+            for j in range(5):
+                t = j / 4.0
+                rx = side * (0.06 + t * 0.26)
+                tx = side * (0.34 + t * 0.56)
+                tz = brow_z_rel + 0.14 - t * 0.22
                 add_projected(
                     [
-                        pt(rx, -0.26 + t * 0.10, 1.04 - t * 0.08),
-                        pt((rx + tx) * 0.5, -0.88 + t * 0.22, 0.78 - t * 0.10),
-                        pt(tx * 0.94, -0.96 + t * 0.34, 0.36 - t * 0.12),
-                        pt(tx, -0.88 + t * 0.38, tz),
+                        pt(rx, -0.22 + t * 0.12, 1.05 - t * 0.08),
+                        pt((rx + tx) * 0.5, -0.86 + t * 0.26, 0.82 - t * 0.10),
+                        pt(tx * 0.94, -0.92 + t * 0.40, 0.44 - t * 0.12),
+                        pt(tx, -0.82 + t * 0.44, tz),
                     ],
-                    off=0.009,
+                    off=0.010,
                 )
-        # 2. 4 face-framing side tresses (2 per side) curving beside cheeks down above collarbone
-        for side in (-1.0, 1.0):
-            for j, (y_off, x_out) in enumerate(((-0.28, 0.90), (-0.06, 0.96))):
-                _add_lock_spline(
-                    cd,
-                    _catmull_rom_resample(
-                        [
-                            pt(side * (0.62 + j * 0.05), y_off * 0.4, 0.84 - j * 0.04),
-                            pt(side * x_out, y_off + 0.04, 0.28),
-                            pt(side * (x_out + 0.06), y_off + 0.14, -0.45),
-                            pt(side * (x_out + 0.10), y_off + 0.22, max(safe_drop_rel, -1.28 + j * 0.06)),
-                        ],
-                        samples=16,
-                    ),
-                )
-        # 3. 15 overlapping crown-to-shoulder rear ribbons ending cleanly above mantle
-        for i in range(15):
-            u = (i / 14.0) * 2.0 - 1.0
-            lat = u * 0.88
-            drop_z = max(safe_drop_rel, -1.36 + abs(u) * 0.18)
+        # 2. 26 overlapping 360-degree crown-to-shoulder curtain locks (-30 deg right temple -> +210 deg left temple)
+        for i in range(26):
+            ang = math.radians(-30.0 + (i / 25.0) * 240.0)
+            ca, sa = math.cos(ang), math.sin(ang)
+            drop_z = max(safe_drop_rel, -1.28 + 0.16 * abs(ca))
             add_projected(
                 [
-                    pt(lat * 0.40, -0.34, 1.08),
-                    pt(lat * 0.72, 0.12, 1.12 - abs(u) * 0.12),
-                    pt(lat * 0.88, 0.72, 0.68 - abs(u) * 0.12),
-                    pt(lat * 0.92, 1.04, 0.12 - abs(u) * 0.10),
-                    pt(lat * 0.92, 1.08, -0.48 + abs(u) * 0.06),
-                    pt(lat * 0.90, 1.02, drop_z),
+                    pt(ca * 0.38, sa * 0.34 - 0.04, 1.08 - 0.04 * abs(ca)),
+                    pt(ca * 0.72, sa * 0.70 + 0.06, 0.94 - 0.10 * abs(ca)),
+                    pt(ca * 0.94, sa * 0.94 + 0.10, 0.46 - 0.08 * abs(ca)),
+                    pt(ca * 1.02, sa * 1.02 + 0.12, -0.06),
+                    pt(ca * 1.04, sa * 1.04 + 0.14, -0.62),
+                    pt(ca * 1.02, sa * 1.00 + 0.16, drop_z),
                 ],
                 off=rear_off,
             )
-        # 4. 7 lower nape filler locks
-        for i in range(-3, 4):
-            ox = i * 0.22
-            drop_z = max(safe_drop_rel, -1.32 + abs(i) * 0.06)
+        # 3. 11 lower nape & behind-ear filler locks covering lower rear/sides cleanly
+        for i in range(11):
+            ang = math.radians(-10.0 + (i / 10.0) * 200.0)
+            ca, sa = math.cos(ang), math.sin(ang)
+            drop_z = max(safe_drop_rel, -1.32 + 0.12 * abs(ca))
             add_projected(
                 [
-                    pt(ox * 0.64, 0.56, 0.46),
-                    pt(ox * 0.84, 0.98, 0.06),
-                    pt(ox * 0.86, 1.04, -0.52),
-                    pt(ox * 0.82, 0.98, drop_z),
+                    pt(ca * 0.76, sa * 0.74 + 0.06, 0.42),
+                    pt(ca * 0.94, sa * 0.94 + 0.10, -0.02),
+                    pt(ca * 0.98, sa * 0.98 + 0.12, -0.56),
+                    pt(ca * 0.94, sa * 0.94 + 0.14, drop_z),
                 ],
                 off=rear_off,
             )

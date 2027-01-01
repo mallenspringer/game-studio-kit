@@ -527,6 +527,7 @@ def build_belt_and_pouches(
     tunic_obj: bpy.types.Object | None = None,
     include_baldric: bool = True,
     include_rope: bool = True,
+    pouch_angles: tuple[float, ...] = (0.0, math.pi),
 ):
     """Conformal waist belt, flat cross-chest & back baldric terminating strictly at the belt, dual hip pouches, coiled rope + buckles."""
     bm = bmesh.new()
@@ -631,8 +632,8 @@ def build_belt_and_pouches(
     bkl_pt, bkl_nrm = _proj_radial(-math.pi * 0.5, belt_z, off=0.013)
     _add_beveled_box(bm_trim, bkl_pt + bkl_nrm * 0.004, (0.056, 0.018, 0.052), bevel=0.005)
 
-    # Dual hip pouches + metal flap clasps anchored cleanly onto outer belt ring points (0, pi)
-    for ang in (0.0, math.pi):
+    # Dual hip pouches + metal flap clasps anchored cleanly onto outer belt ring points
+    for ang in pouch_angles:
         hp_pt, hp_nrm = _proj_radial(ang, belt_z - 0.048, off=0.006)
         _add_beveled_box(bm, hp_pt + hp_nrm * 0.008, (0.038, 0.062, 0.064), bevel=0.008)
         _add_beveled_box(bm_trim, hp_pt + hp_nrm * 0.026 + Vector((0.0, 0.0, 0.016)), (0.010, 0.016, 0.016), bevel=0.002)

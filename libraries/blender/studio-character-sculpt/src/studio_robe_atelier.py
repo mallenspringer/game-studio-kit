@@ -147,19 +147,19 @@ def _apply_leg_aware_skirt_weights(
         for vg in obj.vertex_groups:
             vg.remove([v.index])
 
-        w_hips = max(0.30, (1.0 - t_down) * 0.85 + 0.30 * (1.0 - abs(u)))
+        w_hips = max(0.06, ((1.0 - t_down) ** 1.35) * 0.88 + 0.10 * (1.0 - abs(u)) * (1.0 - t_down * 0.65))
         w_leg_total = max(0.0, 1.0 - w_hips)
         t_lower = max(0.0, min(1.0, (z_knee + 0.08 - z) / max(0.05, z_knee + 0.08 - z_hem)))
 
         w_map: dict[str, float] = {"Hips": w_hips}
         if "UpperLeg.L" in vgs and t_l > 0.02:
-            w_map["UpperLeg.L"] = w_leg_total * t_l * (1.0 - 0.55 * t_lower)
+            w_map["UpperLeg.L"] = w_leg_total * t_l * (1.0 - 0.72 * t_lower)
         if "LowerLeg.L" in vgs and t_l > 0.02 and t_lower > 0.01:
-            w_map["LowerLeg.L"] = w_leg_total * t_l * (0.55 * t_lower)
+            w_map["LowerLeg.L"] = w_leg_total * t_l * (0.72 * t_lower)
         if "UpperLeg.R" in vgs and t_r > 0.02:
-            w_map["UpperLeg.R"] = w_leg_total * t_r * (1.0 - 0.55 * t_lower)
+            w_map["UpperLeg.R"] = w_leg_total * t_r * (1.0 - 0.72 * t_lower)
         if "LowerLeg.R" in vgs and t_r > 0.02 and t_lower > 0.01:
-            w_map["LowerLeg.R"] = w_leg_total * t_r * (0.55 * t_lower)
+            w_map["LowerLeg.R"] = w_leg_total * t_r * (0.72 * t_lower)
 
         # Keep at most 4 largest weights and normalize
         top4 = sorted(w_map.items(), key=lambda kv: kv[1], reverse=True)[:4]
@@ -177,7 +177,7 @@ def build_layered_mage_robe(
     arm_obj: bpy.types.Object | None = None,
     name: str = "Tunic_Robe",
     open_front: bool = False,
-    hem_z: float = 0.11,
+    hem_z: float = 0.18,
     robe_color: tuple[float, float, float, float] = (0.18, 0.20, 0.42, 1.0),
     trim_color: tuple[float, float, float, float] = (0.80, 0.64, 0.28, 1.0),
     return_trim: bool = True,
@@ -255,8 +255,8 @@ def build_layered_mage_robe(
     sk_grid: list[list[bmesh.types.BMVert]] = []
     for r in range(sk_rows + 1):
         tv = r / sk_rows
-        rx = waist_rx * (1.05 + tv * 1.02)
-        ry = waist_ry * (1.05 + tv * 1.05)
+        rx = waist_rx * (1.06 + tv * 1.24)
+        ry = waist_ry * (1.06 + tv * 1.32)
         z = 0.835 - tv * (0.835 - hem_z)
         row_v = []
         for c in range(sk_cols):
@@ -696,8 +696,8 @@ def build_sacred_circlet(
     sk = _skull_metrics(body_obj, arm_obj)
     hc: Vector = sk["center"]  # type: ignore[assignment]
     eye_z = float(sk["eye_z"])
-    cz = eye_z + 0.050
-    h_bvh = _build_region_bvh(hair_obj, z_min=eye_z + 0.01, z_max=cz + 0.06, abs_x_max=0.14) if hair_obj else None
+    cz = eye_z + 0.052
+    h_bvh = _build_region_bvh(hair_obj, z_min=eye_z, z_max=cz + 0.08, abs_x_max=0.15) if hair_obj else None
     b_bvh = _build_region_bvh(body_obj, z_min=eye_z + 0.01, z_max=cz + 0.06, abs_x_max=0.12)
 
     bm = bmesh.new()
@@ -717,7 +717,7 @@ def build_sacred_circlet(
                 if r > max_r:
                     max_r = r
         dip = -0.012 if sa < -0.5 else 0.0
-        pts.append(Vector((hc.x + ca * (max_r + 0.006), hc.y + sa * (max_r + 0.006), cz + dip * ((-sa - 0.5) / 0.5))))
+        pts.append(Vector((hc.x + ca * (max_r + 0.008), hc.y + sa * (max_r + 0.008), cz + dip * ((-sa - 0.5) / 0.5))))
     _sweep_tapered_tube(bm, pts, [0.0085] * len(pts), segs=8, cap_base=False, cap_tip=False)
 
     # Central forehead diamond bezel
@@ -751,9 +751,9 @@ def build_priest_mantle_and_stole(
     neck_z = float((arm_obj.matrix_world @ arm_obj.data.bones["Neck"].head_local).z) if (arm_obj and "Neck" in arm_obj.data.bones) else 1.29
     shld_z = float((arm_obj.matrix_world @ arm_obj.data.bones["UpperArm.L"].head_local).z) if (arm_obj and "UpperArm.L" in arm_obj.data.bones) else 1.20
     robe_bvh = _build_region_bvh(robe_obj, z_min=0.14, z_max=neck_z + 0.04, abs_x_max=0.40)
-    mantle_bvh = _build_region_bvh(robe_obj, z_min=shld_z - 0.14, z_max=neck_z + 0.04, abs_x_max=0.22)
+    mantle_bvh = _build_region_bvh(robe_obj, z_min=shld_z - 0.14, z_max=neck_z + 0.04, abs_x_max=0.19)
 
-    # 1. Ivory shoulder capelet (Tunic_Mantle) — torso-only short capelet clearing arms & shoulder blades
+    # 1. Ivory shoulder capelet (Tunic_Mantle) — torso-only short capelet with U-shaped shoulder armhole arches
     bm_m = bmesh.new()
     bm_t = bmesh.new()
     cols, rows = 28, 7
@@ -764,10 +764,12 @@ def build_priest_mantle_and_stole(
         for c in range(cols):
             ang = (c / cols) * math.tau
             ca, sa = math.cos(ang), math.sin(ang)
+            arm_arch = abs(ca) ** 2.4
             z_top = (neck_z - 0.008) - 0.024 * max(0.0, -sa)
-            z = z_top - v * (z_top - (shld_z - 0.105))
-            rx = 0.072 + v * 0.135
-            ry = 0.072 + v * 0.102
+            z_bot = (shld_z - 0.120 - 0.015 * max(0.0, sa)) * (1.0 - arm_arch) + (shld_z + 0.018) * arm_arch
+            z = z_top - v * max(0.020, z_top - z_bot)
+            rx = 0.072 + v * (0.065 + 0.070 * (1.0 - arm_arch))
+            ry = 0.072 + v * 0.108
             pt = Vector((ca * rx, sa * ry - 0.006, z))
             if mantle_bvh is not None:
                 origin = Vector((0.0, 0.0, z)) + Vector((ca, sa, 0.0)) * 0.45
@@ -775,7 +777,7 @@ def build_priest_mantle_and_stole(
                 hl, _hn, _, _ = mantle_bvh.ray_cast(origin, direction, 0.45)
                 if hl is not None:
                     out_dir = Vector((ca, sa, 0.15 * (1.0 - v))).normalized()
-                    cand = hl + out_dir * (0.020 + 0.008 * v)
+                    cand = hl + out_dir * (0.016 + 0.006 * v)
                     if Vector((cand.x, cand.y, 0.0)).length > Vector((pt.x, pt.y, 0.0)).length:
                         pt = cand
                 else:
@@ -785,7 +787,7 @@ def build_priest_mantle_and_stole(
                         n_out = nrm.normalized()
                         if n_out.dot(out_d) < 0.0:
                             n_out = -n_out
-                        cand = loc + n_out * (0.020 + 0.008 * v)
+                        cand = loc + n_out * (0.016 + 0.006 * v)
                         if Vector((cand.x, cand.y, 0.0)).length > Vector((pt.x, pt.y, 0.0)).length:
                             pt = cand
             row_v.append(bm_m.verts.new(pt))
@@ -811,7 +813,7 @@ def build_priest_mantle_and_stole(
     mantle_obj.data.materials.append(_make_robe_mat("StudioPriestIvoryMat", (0.90, 0.88, 0.82, 1.0), roughness=0.62))
 
     # Golden chest cross pendant placed strictly proud of mantle_obj front surface
-    cross_z = shld_z - 0.045
+    cross_z = shld_z - 0.052
     front_candidates = [
         v.co.y for v in mantle_obj.data.vertices
         if abs(v.co.x) <= 0.025 and abs(v.co.z - cross_z) <= 0.025
@@ -994,7 +996,7 @@ def build_belt_wand_holster_mesh(name: str = "RightSheathRodMesh") -> bpy.types.
 def build_hip_prayer_tome_mesh(name: str = "RightSheathTomeMesh") -> bpy.types.Mesh:
     """Compact gold-clasped leather prayer tome slung at right hip."""
     bm = bmesh.new()
-    _add_beveled_box(bm, Vector((0.0, 0.05, 0.0)), (0.042, 0.165, 0.125), bevel=0.006)
+    _add_beveled_box(bm, Vector((0.085, 0.055, -0.012)), (0.095, 0.135, 0.032), bevel=0.005)
     mesh = bpy.data.meshes.new(name)
     bm.to_mesh(mesh)
     bm.free()
