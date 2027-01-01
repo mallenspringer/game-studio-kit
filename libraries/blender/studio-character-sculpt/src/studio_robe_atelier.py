@@ -138,19 +138,16 @@ def _apply_leg_aware_skirt_weights(
             continue
         x = v.co.x
         t_down = max(0.0, min(1.0, (z_waist - z) / max(0.05, z_waist - z_hem)))
-        # Side bias: smooth transition from centered hips to L (+X) / R (-X) leg
-        side_w = max(-1.0, min(1.0, x / 0.10))
-        t_l = max(0.0, side_w) * 0.85 + (0.15 if side_w >= 0 else 0.0)
-        t_r = max(0.0, -side_w) * 0.85 + (0.15 if side_w < 0 else 0.0)
-        norm_lr = max(1e-4, t_l + t_r)
-        t_l /= norm_lr
-        t_r /= norm_lr
+        # C1 smoothstep blend across x=0 so front/back skirt centerline never splits or pinches
+        u = max(-1.0, min(1.0, x / 0.14))
+        t_l = 0.5 + 0.5 * (u * (1.5 - 0.5 * u * u))
+        t_r = 1.0 - t_l
 
         # Clear existing weights on lower skirt vertex before assigning clean leg blend
         for vg in obj.vertex_groups:
             vg.remove([v.index])
 
-        w_hips = (1.0 - t_down) * 0.90 + 0.10 * (1.0 - abs(side_w))
+        w_hips = max(0.30, (1.0 - t_down) * 0.85 + 0.30 * (1.0 - abs(u)))
         w_leg_total = max(0.0, 1.0 - w_hips)
         t_lower = max(0.0, min(1.0, (z_knee + 0.08 - z) / max(0.05, z_knee + 0.08 - z_hem)))
 
@@ -189,7 +186,8 @@ def build_layered_mage_robe(
     cuts = _forearm_cut_planes(arm_obj, frac=0.72)
 
     def pred(p: Vector) -> bool:
-        if not (0.785 <= p.z <= 1.298):
+        front_scoop = 0.026 * max(0.0, (-p.y - 0.01) / 0.09)
+        if not (0.785 <= p.z <= 1.292 - front_scoop):
             return False
         for cp, cn, _ in cuts:
             if (p - cp).dot(cn) > 0.004 and abs(p.x) > 0.24:
@@ -257,8 +255,8 @@ def build_layered_mage_robe(
     sk_grid: list[list[bmesh.types.BMVert]] = []
     for r in range(sk_rows + 1):
         tv = r / sk_rows
-        rx = waist_rx * (1.06 + tv * 1.15)
-        ry = waist_ry * (1.06 + tv * 1.25)
+        rx = waist_rx * (1.05 + tv * 1.02)
+        ry = waist_ry * (1.05 + tv * 1.05)
         z = 0.835 - tv * (0.835 - hem_z)
         row_v = []
         for c in range(sk_cols):
@@ -272,7 +270,7 @@ def build_layered_mage_robe(
     for r in range(sk_rows):
         for c in range(sk_cols):
             cn_i = (c + 1) % sk_cols
-            bm.faces.new((sk_grid[r][c], sk_grid[r][cn_i], sk_grid[r + 1][cn_i], sk_grid[r + 1][c]))
+            bm.faces.new((sk_grid[r][c], sk_grid[r + 1][c], sk_grid[r + 1][cn_i], sk_grid[r][cn_i]))
 
     # Optional front inverted-V over-robe border trim (Sorcerer look)
     if open_front:
@@ -281,8 +279,8 @@ def build_layered_mage_robe(
             for r in range(sk_rows + 1):
                 tv = r / sk_rows
                 ang = sx * (0.10 + tv * 0.42)
-                rx = waist_rx * (1.06 + tv * 1.15) + 0.012
-                ry = waist_ry * (1.06 + tv * 1.25) + 0.012
+                rx = waist_rx * (1.05 + tv * 1.02) + 0.012
+                ry = waist_ry * (1.05 + tv * 1.05) + 0.012
                 z = 0.835 - tv * (0.835 - hem_z)
                 pts_f.append(Vector((waist_cx + math.sin(ang) * rx, waist_cy - math.cos(ang) * ry, z)))
             _sweep_tapered_tube(bm_trim, pts_f, [0.009] * len(pts_f), segs=6)
@@ -291,14 +289,38 @@ def build_layered_mage_robe(
     hem_pts = [v.co.copy() for v in sk_grid[-1]] + [sk_grid[-1][0].co.copy()]
     _sweep_tapered_tube(bm_trim, hem_pts, [0.011] * len(hem_pts), segs=6, cap_base=False, cap_tip=False)
 
-    # Subtle sleeve cuff trim rings
-    for cp, cn, _ in cuts:
+    # Fitted sleeve cuff trim rings extracted strictly from boundary sleeve border vertices
+    cuff_ranges: list[tuple[int, int, str]] = []
+    for cp, cn, is_left in cuts:
         ref = Vector((0.0, 0.0, 1.0)) if abs(cn.z) < 0.85 else Vector((1.0, 0.0, 0.0))
         u_ax = ref.cross(cn).normalized()
         v_ax = cn.cross(u_ax).normalized()
-        c_pts = [cp - cn * 0.010 + (u_ax * math.cos(i / 16 * math.tau) + v_ax * math.sin(i / 16 * math.tau)) * 0.056 for i in range(17)]
-        _sweep_tapered_tube(bm_trim, c_pts, [0.008] * len(c_pts), segs=6, cap_base=False, cap_tip=False)
+        ring_vs = [
+            v.co.copy() for v in bm.verts
+            if v.is_boundary
+            and (v.co.x > 0.20 if is_left else v.co.x < -0.20)
+            and abs((v.co - cp).dot(cn)) <= 0.025
+        ]
+        if len(ring_vs) < 8:
+            ring_vs = [
+                v.co.copy() for v in bm.verts
+                if (v.co.x > 0.20 if is_left else v.co.x < -0.20)
+                and abs((v.co - cp).dot(cn)) <= 0.010
+            ]
+        if len(ring_vs) >= 8:
+            c0 = sum(ring_vs, Vector((0.0, 0.0, 0.0))) / len(ring_vs)
+            sorted_vs = sorted(
+                ring_vs,
+                key=lambda pt: math.atan2((pt - c0).dot(v_ax), (pt - c0).dot(u_ax)),
+            )
+            c_pts = [pt + (pt - c0).normalized() * 0.002 for pt in sorted_vs]
+            c_pts.append(c_pts[0].copy())
+            v_start = len(bm_trim.verts)
+            _sweep_tapered_tube(bm_trim, c_pts, [0.0065] * len(c_pts), segs=6, cap_base=False, cap_tip=False)
+            v_end = len(bm_trim.verts)
+            cuff_ranges.append((v_start, v_end, "LowerArm.L" if is_left else "LowerArm.R"))
 
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.normal_update()
     bm.to_mesh(robe_obj.data)
     bm.free()
@@ -327,6 +349,16 @@ def build_layered_mage_robe(
 
     transfer_body_weights(trim_obj, body_obj, arm_obj, max_influences=4)
     _apply_leg_aware_skirt_weights(trim_obj, arm_obj, z_waist=0.82, z_knee=0.42, z_hem=hem_z)
+    # Pin sleeve cuff trim rings strictly by exact vertex index range to LowerArm.L/R
+    if arm_obj is not None and cuff_ranges:
+        for v_start, v_end, bone_name in cuff_ranges:
+            if bone_name not in arm_obj.data.bones:
+                continue
+            target_vg = trim_obj.vertex_groups.get(bone_name) or trim_obj.vertex_groups.new(name=bone_name)
+            for idx in range(v_start, min(v_end, len(trim_obj.data.vertices))):
+                for vg in trim_obj.vertex_groups:
+                    vg.remove([idx])
+                target_vg.add([idx], 1.0, "REPLACE")
     return robe_obj, trim_obj
 
 
@@ -508,6 +540,41 @@ def build_sorcerer_shadow_cowl(
             cn = (c + 1) % cols
             bm.faces.new((grid[r][c], grid[r][cn], grid[r + 1][cn], grid[r + 1][c]))
 
+    # Fitted rear/side shadow head shroud wrapping back/sides of cranium, ears & nape
+    # (open strictly across the front face aperture under the hat brim)
+    sk = _skull_metrics(body_obj, arm_obj)
+    hc: Vector = sk["center"]  # type: ignore[assignment]
+    eye_z = float(sk["eye_z"])
+    skull_bvh = _build_region_bvh(body_obj, z_min=neck_z - 0.02, z_max=eye_z + 0.08, abs_x_max=0.14)
+    sh_cols, sh_rows = 20, 7
+    sh_grid: list[list[bmesh.types.BMVert]] = []
+    # Sweep angle from right temple (-20 deg) around back (+90 deg) to left temple (+200 deg)
+    ang_start = math.radians(-20.0)
+    ang_end = math.radians(200.0)
+    for r in range(sh_rows + 1):
+        tv = r / sh_rows
+        z = (eye_z + 0.056) - tv * ((eye_z + 0.056) - (neck_z - 0.01))
+        row_v = []
+        for c in range(sh_cols + 1):
+            tu = c / sh_cols
+            ang = ang_start + tu * (ang_end - ang_start)
+            ca, sa = math.cos(ang), math.sin(ang)
+            pt = Vector((hc.x + ca * 0.092, hc.y + sa * 0.102, z))
+            if skull_bvh is not None:
+                d_out = Vector((ca, sa, 0.0)).normalized()
+                hl, _, _, _ = skull_bvh.ray_cast(Vector((hc.x, hc.y, z)) + d_out * 0.24, -d_out, 0.24)
+                if hl is not None:
+                    r_sk = Vector((hl.x - hc.x, hl.y - hc.y, 0.0)).length + 0.008
+                    pt.x = hc.x + ca * r_sk
+                    pt.y = hc.y + sa * r_sk
+            if pt.y < hc.y - 0.035:
+                pt.y = hc.y - 0.035
+            row_v.append(bm.verts.new(pt))
+        sh_grid.append(row_v)
+    for r in range(sh_rows):
+        for c in range(sh_cols):
+            bm.faces.new((sh_grid[r][c], sh_grid[r][c + 1], sh_grid[r + 1][c + 1], sh_grid[r + 1][c]))
+
     bm.normal_update()
     mesh = bpy.data.meshes.new(f"{name}Mesh")
     bm.to_mesh(mesh)
@@ -522,12 +589,19 @@ def build_sorcerer_shadow_cowl(
     cowl_obj.vertex_groups.clear()
     vg_uc = cowl_obj.vertex_groups.new(name="UpperChest")
     vg_nk = cowl_obj.vertex_groups.new(name="Neck")
+    vg_hd = cowl_obj.vertex_groups.new(name="Head") if (arm_obj and "Head" in arm_obj.data.bones) else None
     for vert in cowl_obj.data.vertices:
-        t_nk = max(0.0, min(1.0, (vert.co.z - (neck_z - 0.05)) / 0.075))
-        if t_nk > 0.01:
-            vg_nk.add([vert.index], t_nk, "REPLACE")
-        if 1.0 - t_nk > 0.01:
-            vg_uc.add([vert.index], 1.0 - t_nk, "REPLACE")
+        z = vert.co.z
+        if vg_hd is not None and z >= neck_z + 0.035:
+            vg_hd.add([vert.index], 1.0, "REPLACE")
+        elif z > neck_z - 0.02:
+            t_hd = max(0.0, min(1.0, (z - (neck_z - 0.02)) / 0.055))
+            if t_hd > 0.01:
+                (vg_hd or vg_nk).add([vert.index], t_hd, "REPLACE")
+            if 1.0 - t_hd > 0.01:
+                vg_nk.add([vert.index], 1.0 - t_hd, "REPLACE")
+        else:
+            vg_uc.add([vert.index], 1.0, "REPLACE")
     if arm_obj is not None:
         cowl_obj.parent = arm_obj
         amod = cowl_obj.modifiers.new("Armature", "ARMATURE")
@@ -643,7 +717,7 @@ def build_sacred_circlet(
                 if r > max_r:
                     max_r = r
         dip = -0.012 if sa < -0.5 else 0.0
-        pts.append(Vector((hc.x + ca * (max_r + 0.003), hc.y + sa * (max_r + 0.003), cz + dip * ((-sa - 0.5) / 0.5))))
+        pts.append(Vector((hc.x + ca * (max_r + 0.006), hc.y + sa * (max_r + 0.006), cz + dip * ((-sa - 0.5) / 0.5))))
     _sweep_tapered_tube(bm, pts, [0.0085] * len(pts), segs=8, cap_base=False, cap_tip=False)
 
     # Central forehead diamond bezel
@@ -677,8 +751,9 @@ def build_priest_mantle_and_stole(
     neck_z = float((arm_obj.matrix_world @ arm_obj.data.bones["Neck"].head_local).z) if (arm_obj and "Neck" in arm_obj.data.bones) else 1.29
     shld_z = float((arm_obj.matrix_world @ arm_obj.data.bones["UpperArm.L"].head_local).z) if (arm_obj and "UpperArm.L" in arm_obj.data.bones) else 1.20
     robe_bvh = _build_region_bvh(robe_obj, z_min=0.14, z_max=neck_z + 0.04, abs_x_max=0.40)
+    mantle_bvh = _build_region_bvh(robe_obj, z_min=shld_z - 0.14, z_max=neck_z + 0.04, abs_x_max=0.22)
 
-    # 1. Ivory shoulder capelet (Tunic_Mantle)
+    # 1. Ivory shoulder capelet (Tunic_Mantle) — torso-only short capelet clearing arms & shoulder blades
     bm_m = bmesh.new()
     bm_t = bmesh.new()
     cols, rows = 28, 7
@@ -689,20 +764,30 @@ def build_priest_mantle_and_stole(
         for c in range(cols):
             ang = (c / cols) * math.tau
             ca, sa = math.cos(ang), math.sin(ang)
-            z = (neck_z + 0.008) - v * (neck_z - shld_z + 0.145)
-            rx = 0.072 + v * 0.165
-            ry = 0.072 + v * 0.115
+            z_top = (neck_z - 0.008) - 0.024 * max(0.0, -sa)
+            z = z_top - v * (z_top - (shld_z - 0.105))
+            rx = 0.072 + v * 0.135
+            ry = 0.072 + v * 0.102
             pt = Vector((ca * rx, sa * ry - 0.006, z))
-            if robe_bvh is not None:
-                loc, nrm, _, _ = robe_bvh.find_nearest(pt)
-                if loc is not None and nrm is not None:
-                    out_d = Vector((ca, sa, 0.3 * (1.0 - v))).normalized()
-                    n_out = nrm.normalized()
-                    if n_out.dot(out_d) < 0.0:
-                        n_out = -n_out
-                    cand = loc + n_out * (0.018 + 0.008 * v)
+            if mantle_bvh is not None:
+                origin = Vector((0.0, 0.0, z)) + Vector((ca, sa, 0.0)) * 0.45
+                direction = Vector((-ca, -sa, 0.0))
+                hl, _hn, _, _ = mantle_bvh.ray_cast(origin, direction, 0.45)
+                if hl is not None:
+                    out_dir = Vector((ca, sa, 0.15 * (1.0 - v))).normalized()
+                    cand = hl + out_dir * (0.020 + 0.008 * v)
                     if Vector((cand.x, cand.y, 0.0)).length > Vector((pt.x, pt.y, 0.0)).length:
                         pt = cand
+                else:
+                    loc, nrm, _, _ = mantle_bvh.find_nearest(pt)
+                    if loc is not None and nrm is not None:
+                        out_d = Vector((ca, sa, 0.3 * (1.0 - v))).normalized()
+                        n_out = nrm.normalized()
+                        if n_out.dot(out_d) < 0.0:
+                            n_out = -n_out
+                        cand = loc + n_out * (0.020 + 0.008 * v)
+                        if Vector((cand.x, cand.y, 0.0)).length > Vector((pt.x, pt.y, 0.0)).length:
+                            pt = cand
             row_v.append(bm_m.verts.new(pt))
         mgrid.append(row_v)
     for r in range(rows):
@@ -714,15 +799,6 @@ def build_priest_mantle_and_stole(
     m_hem = [v.co.copy() for v in mgrid[-1]] + [mgrid[-1][0].co.copy()]
     _sweep_tapered_tube(bm_t, m_hem, [0.0075] * len(m_hem), segs=6, cap_base=False, cap_tip=False)
 
-    # Golden chest cross pendant
-    cross_p = Vector((0.0, -0.145, shld_z - 0.075))
-    if robe_bvh is not None:
-        loc, nrm, _, _ = robe_bvh.find_nearest(cross_p)
-        if loc is not None and nrm is not None:
-            cross_p = loc + Vector((0.0, -0.022, 0.0))
-    _add_beveled_box(bm_t, cross_p, (0.012, 0.010, 0.068), bevel=0.002)
-    _add_beveled_box(bm_t, cross_p + Vector((0.0, 0.0, 0.014)), (0.044, 0.010, 0.012), bevel=0.002)
-
     bm_m.normal_update()
     m_mesh = bpy.data.meshes.new("Tunic_MantleMesh")
     bm_m.to_mesh(m_mesh)
@@ -733,6 +809,17 @@ def build_priest_mantle_and_stole(
     bpy.context.scene.collection.objects.link(mantle_obj)
     _apply_subsurf_solidify(mantle_obj, sub_levels=1, thickness=0.0045, offset=1.0)
     mantle_obj.data.materials.append(_make_robe_mat("StudioPriestIvoryMat", (0.90, 0.88, 0.82, 1.0), roughness=0.62))
+
+    # Golden chest cross pendant placed strictly proud of mantle_obj front surface
+    cross_z = shld_z - 0.045
+    front_candidates = [
+        v.co.y for v in mantle_obj.data.vertices
+        if abs(v.co.x) <= 0.025 and abs(v.co.z - cross_z) <= 0.025
+    ]
+    front_y = min(front_candidates) if front_candidates else -0.155
+    cross_p = Vector((0.0, front_y - 0.012, cross_z))
+    _add_beveled_box(bm_t, cross_p, (0.012, 0.010, 0.068), bevel=0.002)
+    _add_beveled_box(bm_t, cross_p + Vector((0.0, 0.0, 0.014)), (0.044, 0.010, 0.012), bevel=0.002)
 
     # 2. Crimson front tabard + side stole strips (Cloak_Stole)
     bm_s = bmesh.new()
@@ -779,8 +866,21 @@ def build_priest_mantle_and_stole(
     bpy.context.scene.collection.objects.link(trim_obj)
     trim_obj.data.materials.append(_make_robe_mat("StudioCircletGoldMat", (0.86, 0.68, 0.26, 1.0), roughness=0.26, metallic=0.88))
 
-    transfer_body_weights(mantle_obj, body_obj, arm_obj, max_influences=4)
-    transfer_body_weights(trim_obj, body_obj, arm_obj, max_influences=4)
+    # Weight mantle & trim strictly to UpperChest/Neck (zero UpperArm distortion)
+    for obj_m in (mantle_obj, trim_obj):
+        obj_m.vertex_groups.clear()
+        vg_uc = obj_m.vertex_groups.new(name="UpperChest")
+        vg_nk = obj_m.vertex_groups.new(name="Neck")
+        for vert in obj_m.data.vertices:
+            t_nk = max(0.0, min(1.0, (vert.co.z - (neck_z - 0.05)) / 0.07))
+            if t_nk > 0.01:
+                vg_nk.add([vert.index], t_nk, "REPLACE")
+            if 1.0 - t_nk > 0.01:
+                vg_uc.add([vert.index], 1.0 - t_nk, "REPLACE")
+        if arm_obj is not None:
+            obj_m.parent = arm_obj
+            amod = obj_m.modifiers.new("Armature", "ARMATURE")
+            amod.object = arm_obj
     transfer_body_weights(stole_obj, body_obj, arm_obj, max_influences=4)
     _apply_leg_aware_skirt_weights(stole_obj, arm_obj, z_waist=0.82, z_knee=0.42, z_hem=0.23)
     return mantle_obj, stole_obj, trim_obj
