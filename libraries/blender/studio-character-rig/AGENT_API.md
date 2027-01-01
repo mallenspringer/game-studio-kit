@@ -37,8 +37,24 @@ from studio_locomotion import author_shared_clips
 - Export glTF with `export_apply=False`, `export_skins=True`, `export_extras=True`, `export_animations=True`, `export_yup=True` — **never** rescale the armature in Godot (`SpringBoneSimulator3D` requires `scale == Vector3.ONE` on the entire ancestor chain).
 - All pose animations use `set_pose_world_euler(...)` to convert character-space rotations (`X` pitch, `Y` roll/abduction, `Z` yaw) into exact bone-local quaternions.
 
+## v3 Native MPFB2 Rig & CC0 Mocap Retargeter (Recommended)
+Prefer `studio_mpfb_rig.py` + `studio_mocap_retarget.py` over v2 `ARMATURE_AUTO` / procedural sine locomotion:
+```python
+from studio_mpfb_rig import STUDIO_HERO_HEIGHT_M, create_mpfb_heroic_rigged_base
+from studio_mocap_retarget import retarget_quaternius_clips
+
+body, eyes, arm_obj = create_mpfb_heroic_rigged_base(
+    gender=0.72, age=0.46, muscle=0.62, weight=0.40,
+    head_scale=1.03, hand_scale=1.00, foot_scale=1.00,
+    target_height=STUDIO_HERO_HEIGHT_M,
+)
+strides = retarget_quaternius_clips(arm_obj)
+```
+- Preserves MPFB2's artist-painted `game_engine` weights (crisp elbows `~0.067–0.103 m`, zero rubber-band distortion), strips non-deform symmetry groups (`Left`/`Right`), keeps all 30 finger bones, adds `Cape_{L,C,R}_01..04`, and tail-anchors `WeaponSocket.L/.R` (palm center) & `SheathSocket.L/.R` (outer hip/belt).
+- Retargets 11 CC0 clips from `assets/character_kit/mocap/quaternius_ual/AnimationLibrary_Godot_Standard.gltf` (`idle_short`, `walk`, `run`, `battle_idle`, `slash`, `interact`, `open_chest`, `talk`, `hit`, `death`, `cast`) using top-down world-quaternion rest-direction alignment (automatically adducts wide A-pose legs inward, grounds feet to `Z=0.0`).
+
 ## Smoke Test
 ```powershell
-& "J:\Blender\blender.exe" --background --python-exit-code 1 --python "C:\Users\Michael\Documents\00 - apps\game-studio-kit\libraries\blender\studio-character-rig\tests\build_and_verify_rig.py"
+& "J:\Blender\blender.exe" --background --python-exit-code 1 --python "C:\Users\Michael\Documents\00 - apps\game-studio-kit\libraries\blender\studio-character-rig\tests\build_and_verify_rig_v3.py"
 ```
-Then run `studio-blender-mcp` QA tools (`inspect_weights`, `check_clipping`, `inspect_foot_contact`, `render_turntable`, `render_anim_contact_sheet`) on `tests/out/studio_rig_reference.blend`.
+Then run `studio-blender-mcp` QA tools (`audit_character_rig`, `inspect_weights`, `check_clipping(auto_pairs=True)`, `inspect_foot_contact`, `render_turntable`, `render_anim_contact_sheet`) on `tests/out/rig_v3_bare_verify.blend`.

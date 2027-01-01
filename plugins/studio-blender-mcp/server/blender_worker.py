@@ -915,9 +915,23 @@ def handle_audit_character_rig(_args: dict[str, Any]) -> dict[str, Any]:
 
     head_bn = _find_bone_name(arm, ("Head", "head"))
     head_h = 0.0
-    if head_bn:
+    # Measure anatomical chin-to-crown head height from Head-weighted vertices first
+    if head_bn and primary_body is not None:
+        hvg = primary_body.vertex_groups.get(head_bn)
+        if hvg is not None:
+            idx = hvg.index
+            mw = primary_body.matrix_world
+            hzs = [
+                (mw @ v.co).z
+                for v in primary_body.data.vertices
+                for g in v.groups
+                if g.group == idx and g.weight >= 0.65
+            ]
+            if len(hzs) >= 20:
+                head_h = float(max(hzs) - min(hzs))
+    if head_h < 0.05 and head_bn:
         hb = arm.data.bones[head_bn]
-        head_h = float(((arm.matrix_world @ hb.tail_local) - (arm.matrix_world @ hb.head_local)).length)
+        head_h = float(((arm.matrix_world @ hb.tail_local) - (arm.matrix_world @ hb.head_local)).length) * 1.42
     if head_h < 0.05:
         head_h = height_m / 6.5
     heads_tall = height_m / max(1e-4, head_h)
